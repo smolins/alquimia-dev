@@ -101,6 +101,7 @@ void phreeqc_alquimia_setup(const char* input_filename,
   int total_species = RM_GetSpeciesCount(engine->rm_id);
   engine->num_aqueous_complexes = total_species - engine->num_primary;
   engine->num_minerals = RM_GetEquilibriumPhasesCount(engine->rm_id);
+  engine->num_aqueous_kinetics = RM_GetKineticReactionsCount(engine->rm_id);
   engine->num_surface_sites = RM_GetSurfaceSpeciesCount(engine->rm_id);
   engine->num_ion_exchange_sites = RM_GetExchangeSpeciesCount(engine->rm_id);
   engine->num_gases = RM_GetGasComponentsCount(engine->rm_id);
@@ -114,7 +115,7 @@ void phreeqc_alquimia_setup(const char* input_filename,
   sizes->num_ion_exchange_sites = engine->num_ion_exchange_sites;
   sizes->num_gases = engine->num_gases;
   sizes->num_isotherm_species = 0; /* Not directly tracked via PhreeqcRM */
-  sizes->num_aqueous_kinetics = RM_GetKineticReactionsCount(engine->rm_id);
+  sizes->num_aqueous_kinetics = engine->num_aqueous_kinetics;
   
   if (sizes->num_surface_sites > 0 || sizes->num_ion_exchange_sites > 0) {
     sizes->num_sorbed = sizes->num_primary; /* Follow Alquimia convention */
@@ -174,9 +175,14 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
                                        AlquimiaState* state,
                                        AlquimiaAuxiliaryData* aux_data,
                                        AlquimiaEngineStatus* status) {
-  if (pft_engine_state == NULL) {
+  if (pft_engine_state == NULL || *(void**)pft_engine_state == NULL) {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_processcondition: engine_state pointer is NULL.");
+    return;
+  }
+  if (condition == NULL || condition->name == NULL) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_processcondition: condition or condition->name is NULL.");
     return;
   }
   void** pft_engine_state_ptr = (void**)pft_engine_state;
@@ -195,7 +201,7 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
   }
 
   /* A generic condition string typically ends with an index in Alquimia 
-     (e.g., 'initial_1'). We attempt to parse that index out, or assume 1. */
+     (e.g., 'initial_1' or 'bc_0'). We attempt to parse that index out, or assume 1. */
   int condition_index = 1;
   const char* p = condition->name + strlen(condition->name);
   while (p > condition->name && isdigit((unsigned char)*(p - 1))) {
@@ -204,34 +210,42 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
   if (*p != '\0') {
       condition_index = atoi(p);
   }
-
-  /* Define arrays for InitialPhreeqc2Module (size 1 cell * 7 entities) */
-  /* Order: Solution, EqPhase, Exchange, Surface, Gas, Kinetics, SolidSolution */
-  int initial_conditions[7] = {-1, -1, -1, -1, -1, -1, -1};
-  
-  /* We will assign this condition index to all entities for simplicity 
-     if they exist, since Phreeqc usually aligns them. */
-  initial_conditions[0] = condition_index; // Solution
-  if (engine->num_minerals > 0) initial_conditions[1] = condition_index;
-  if (engine->num_ion_exchange_sites > 0) initial_conditions[2] = condition_index;
-  if (engine->num_surface_sites > 0) initial_conditions[3] = condition_index;
-  if (engine->num_gases > 0) initial_conditions[4] = condition_index;
-
-  int rm_status = RM_InitialPhreeqc2Module(engine->rm_id, initial_conditions, NULL, NULL);
-  if (rm_status < 0) {
-    status->error = rm_status;
-    snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_processcondition: RM_InitialPhreeqc2Module failed.");
+  if (condition_index < 0) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_processcondition: Invalid negative condition index %d parsed from '%s'.",
+             condition_index, condition->name);
     return;
   }
 
-  /* Create a unique negative index to represent this specific initial condition 
-     in PhreeqcRM's state map, avoiding overlap with positive natural_ids. */
-  int state_index = -condition_index;
-  RM_StateSave(engine->rm_id, state_index);
+  /* Clear any previous reactants in worker cell 0, then transfer SOLUTION and all
+     matching reactants (EQUILIBRIUM_PHASES, EXCHANGE, SURFACE, GAS_PHASE,
+     SOLID_SOLUTIONS, KINETICS) defined for condition_index in InitialPhreeqc. */
+  RM_RunString(engine->rm_id, 1, 0, 0, "DELETE; -cell 0\n");
+  int module_cell = 0;
+  int rm_status = RM_InitialPhreeqcCell2Module(engine->rm_id, condition_index, &module_cell, 1);
+  if (rm_status < 0) {
+    status->error = rm_status;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_processcondition: RM_InitialPhreeqcCell2Module failed for condition '%s' (index %d).",
+             condition->name, condition_index);
+    return;
+  }
+
+  /* Encode a strictly negative state index -(condition_index + 1) so condition 0
+     maps to -1 and never collides with non-negative cell natural_ids (>= 0). */
+  int state_index = -(condition_index + 1);
+  rm_status = RM_StateSave(engine->rm_id, state_index);
+  if (rm_status < 0) {
+    status->error = rm_status;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_processcondition: RM_StateSave failed for state_index %d.", state_index);
+    return;
+  }
   
   /* Store this unique state index in the auxiliary data so the transport code 
-     can pass it back to us during ReactionStepOperatorSplit at Time Step 1. */
-  if (aux_data->aux_ints.size > 0 && aux_data->aux_ints.data != NULL) {
+     can pass it back to us during ReactionStepOperatorSplit or GetAuxiliaryOutput. */
+  if (aux_data != NULL && aux_data->aux_ints.size > 0 && aux_data->aux_ints.data != NULL) {
       aux_data->aux_ints.data[0] = state_index;
   }
 
@@ -251,9 +265,17 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
                                                 AlquimiaAuxiliaryData* aux_data,
                                                 int natural_id,
                                                 AlquimiaEngineStatus* status) {
-  if (pft_engine_state == NULL) {
+  if (pft_engine_state == NULL || *(void**)pft_engine_state == NULL) {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_reactionstepoperatorsplit: engine_state pointer is NULL.");
+    status->converged = false;
+    return;
+  }
+  if (natural_id < 0) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_reactionstepoperatorsplit: natural_id (%d) must be non-negative.", natural_id);
+    status->converged = false;
     return;
   }
   void** pft_engine_state_ptr = (void**)pft_engine_state;
@@ -266,18 +288,18 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
   if (rm_status < 0) {
       /* If this fails, the cell has never been saved (Time Step 1). 
          We pull the unique negative state index saved during ProcessCondition. */
-      if (aux_data->aux_ints.size > 0 && aux_data->aux_ints.data != NULL) {
+      if (aux_data != NULL && aux_data->aux_ints.size > 0 &&
+          aux_data->aux_ints.data != NULL && aux_data->aux_ints.data[0] < 0) {
           int state_index = aux_data->aux_ints.data[0];
           rm_status = RM_StateApply(engine->rm_id, state_index);
-          if (rm_status < 0) {
-              /* If this still fails, the transport code somehow didn't call 
-                 ProcessCondition properly. We can't recover. */
-              status->error = rm_status;
-              snprintf(status->message, kAlquimiaMaxStringLength, 
-                       "phreeqc_alquimia_reactionstepoperatorsplit: Failed to apply initial state.");
-              status->converged = false;
-              return;
-          }
+      }
+      if (rm_status < 0) {
+          status->error = rm_status;
+          snprintf(status->message, kAlquimiaMaxStringLength, 
+                   "phreeqc_alquimia_reactionstepoperatorsplit: Failed to apply initial state for natural_id %d.",
+                   natural_id);
+          status->converged = false;
+          return;
       }
   }
 
@@ -334,20 +356,34 @@ void phreeqc_alquimia_getauxiliaryoutput(void* pft_engine_state,
                                          AlquimiaAuxiliaryOutputData* aux_out,
                                          int natural_id,                                         
                                          AlquimiaEngineStatus* status) {
-  if (pft_engine_state == NULL) {
+  if (pft_engine_state == NULL || *(void**)pft_engine_state == NULL) {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_getauxiliaryoutput: engine_state pointer is NULL.");
+    return;
+  }
+  if (natural_id < 0) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_getauxiliaryoutput: natural_id (%d) must be non-negative.", natural_id);
     return;
   }
   void** pft_engine_state_ptr = (void**)pft_engine_state;
   PhreeqcRMEngineState* engine = (PhreeqcRMEngineState*)(*pft_engine_state_ptr);
 
-  /* Apply the state for the requested cell */
+  /* Apply the state for the requested cell, falling back to the initial condition
+     state in aux_data if called at t = 0 before ReactionStepOperatorSplit. */
   int rm_status = RM_StateApply(engine->rm_id, natural_id);
   if (rm_status < 0) {
-      status->error = rm_status;
-      snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_getauxiliaryoutput: RM_StateApply failed for natural_id %d.", natural_id);
-      return;
+      if (aux_data != NULL && aux_data->aux_ints.size > 0 &&
+          aux_data->aux_ints.data != NULL && aux_data->aux_ints.data[0] < 0) {
+          rm_status = RM_StateApply(engine->rm_id, aux_data->aux_ints.data[0]);
+      }
+      if (rm_status < 0) {
+          status->error = rm_status;
+          snprintf(status->message, kAlquimiaMaxStringLength,
+                   "phreeqc_alquimia_getauxiliaryoutput: RM_StateApply failed for natural_id %d.", natural_id);
+          return;
+      }
   }
 
   /* Retrieve Species Data */
@@ -409,7 +445,7 @@ void phreeqc_alquimia_getauxiliaryoutput(void* pft_engine_state,
 void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
                                          AlquimiaProblemMetaData* meta_data,
                                          AlquimiaEngineStatus* status) {
-  if (pft_engine_state == NULL) {
+  if (pft_engine_state == NULL || *(void**)pft_engine_state == NULL) {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_getproblemmetadata: engine_state pointer is NULL.");
     return;
@@ -421,15 +457,24 @@ void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
   
   if (meta_data->primary_names.data != NULL) {
       for (int i = 0; i < engine->num_primary && i < meta_data->primary_names.size; ++i) {
-          RM_GetComponent(engine->rm_id, i, name_buffer, 100);
+          RM_GetComponent(engine->rm_id, i, name_buffer, sizeof(name_buffer));
           if (meta_data->primary_names.data[i]) free(meta_data->primary_names.data[i]);
           meta_data->primary_names.data[i] = AlquimiaStringDup(name_buffer);
+          if (meta_data->positivity.data != NULL && i < meta_data->positivity.size) {
+              if (AlquimiaCaseInsensitiveStringCompare(name_buffer, "Charge") ||
+                  AlquimiaCaseInsensitiveStringCompare(name_buffer, "H") ||
+                  AlquimiaCaseInsensitiveStringCompare(name_buffer, "O")) {
+                  meta_data->positivity.data[i] = 0;
+              } else {
+                  meta_data->positivity.data[i] = 1;
+              }
+          }
       }
   }
 
   if (meta_data->mineral_names.data != NULL) {
       for (int i = 0; i < engine->num_minerals && i < meta_data->mineral_names.size; ++i) {
-          RM_GetEquilibriumPhasesName(engine->rm_id, i, name_buffer, 100);
+          RM_GetEquilibriumPhasesName(engine->rm_id, i, name_buffer, sizeof(name_buffer));
           if (meta_data->mineral_names.data[i]) free(meta_data->mineral_names.data[i]);
           meta_data->mineral_names.data[i] = AlquimiaStringDup(name_buffer);
       }
@@ -437,7 +482,7 @@ void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
 
   if (meta_data->surface_site_names.data != NULL) {
       for (int i = 0; i < engine->num_surface_sites && i < meta_data->surface_site_names.size; ++i) {
-          RM_GetSurfaceName(engine->rm_id, i, name_buffer, 100);
+          RM_GetSurfaceName(engine->rm_id, i, name_buffer, sizeof(name_buffer));
           if (meta_data->surface_site_names.data[i]) free(meta_data->surface_site_names.data[i]);
           meta_data->surface_site_names.data[i] = AlquimiaStringDup(name_buffer);
       }
@@ -445,15 +490,23 @@ void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
 
   if (meta_data->ion_exchange_names.data != NULL) {
       for (int i = 0; i < engine->num_ion_exchange_sites && i < meta_data->ion_exchange_names.size; ++i) {
-          RM_GetExchangeName(engine->rm_id, i, name_buffer, 100);
+          RM_GetExchangeName(engine->rm_id, i, name_buffer, sizeof(name_buffer));
           if (meta_data->ion_exchange_names.data[i]) free(meta_data->ion_exchange_names.data[i]);
           meta_data->ion_exchange_names.data[i] = AlquimiaStringDup(name_buffer);
+      }
+  }
+
+  if (meta_data->aqueous_kinetic_names.data != NULL) {
+      for (int i = 0; i < engine->num_aqueous_kinetics && i < meta_data->aqueous_kinetic_names.size; ++i) {
+          RM_GetKineticReactionsName(engine->rm_id, i, name_buffer, sizeof(name_buffer));
+          if (meta_data->aqueous_kinetic_names.data[i]) free(meta_data->aqueous_kinetic_names.data[i]);
+          meta_data->aqueous_kinetic_names.data[i] = AlquimiaStringDup(name_buffer);
       }
   }
   
   if (meta_data->gas_names.data != NULL) {
       for (int i = 0; i < engine->num_gases && i < meta_data->gas_names.size; ++i) {
-          RM_GetGasComponentsName(engine->rm_id, i, name_buffer, 100);
+          RM_GetGasComponentsName(engine->rm_id, i, name_buffer, sizeof(name_buffer));
           if (meta_data->gas_names.data[i]) free(meta_data->gas_names.data[i]);
           meta_data->gas_names.data[i] = AlquimiaStringDup(name_buffer);
       }

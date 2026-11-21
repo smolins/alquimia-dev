@@ -20,6 +20,7 @@ typedef struct {
   int num_primary;
   int num_aqueous_complexes;
   int num_minerals;
+  int num_aqueous_kinetics;
   int num_surface_sites;
   int num_ion_exchange_sites;
   int num_gases;

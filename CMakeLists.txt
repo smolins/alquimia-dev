@@ -286,12 +286,9 @@ if (ALQUIMIA_NEED_PETSC)
   endif()
 endif()
 
-# Include the binary directory in the header file search path,
-# since it's where we place generated files.
-include_directories("${PROJECT_BINARY_DIR}")
-
-# Source code itself.
-include_directories("${PROJECT_SOURCE_DIR}")
+# Include the binary and source directories first in the header search path
+# so generated/local headers take precedence over an existing install prefix.
+include_directories(BEFORE "${PROJECT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}")
 add_subdirectory(alquimia)
 
 # Unit testing.
