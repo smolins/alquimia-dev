@@ -38,3 +38,11 @@ if (ALQUIMIA_HAVE_CRUNCHFLOW)
   add_alquimia_batch_chem_benchmark(ch4_o2_crunch_cc ch4-o2-crunch-cc.cfg)
 endif()
 
+if (ALQUIMIA_HAVE_PHREEQC)
+  add_alquimia_batch_chem_benchmark(calcite_short_phreeqc calcite-short-phreeqc.cfg)
+  add_alquimia_batch_chem_benchmark(calcite_vf_phreeqc calcite-vf-phreeqc.cfg)
+  add_alquimia_batch_chem_benchmark(general_reaction_phreeqc general-reaction-phreeqc.cfg)
+  add_alquimia_batch_chem_benchmark(ion_exchange_valocchi_phreeqc ion-exchange-valocchi-phreeqc.cfg)
+  add_alquimia_batch_chem_benchmark(surface_complexation_2_phreeqc surface-complexation-2-phreeqc.cfg)
+endif()
+

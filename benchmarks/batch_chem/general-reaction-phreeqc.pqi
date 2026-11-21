@@ -1,0 +1,24 @@
+DATABASE general-reaction-phreeqc.dat
+
+# First-order irreversible aqueous reaction A -> B (k_f = 1.15741e-6 s^-1 = 0.1 d^-1)
+RATES
+  A_to_B
+  -start
+  10 rate = 1.15741e-6 * TOT("A") * TOT("water")
+  20 SAVE rate * TIME
+  -end
+
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 7.0 charge
+  A  1.0e-4
+  B  2.0e-5
+
+KINETICS 1
+  A_to_B
+    -formula A -1.0 B 1.0
+    -m0 1.0
+    -m  1.0
+    -tol 1.0e-15
+END

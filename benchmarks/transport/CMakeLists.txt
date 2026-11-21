@@ -17,3 +17,10 @@ if (ALQUIMIA_HAVE_CRUNCHFLOW)
   add_alquimia_transport_benchmark(ion_exchange_1d_crunch ion-exchange-1d-crunch.cfg)
 endif()
 
+if (ALQUIMIA_HAVE_PHREEQC)
+  add_alquimia_transport_benchmark(tracer_1d_phreeqc tracer-1d-phreeqc.cfg)
+  add_alquimia_transport_benchmark(tritium_1d_phreeqc tritium-1d-phreeqc.cfg)
+  add_alquimia_transport_benchmark(calcite_1d_phreeqc calcite-1d-phreeqc.cfg)
+  add_alquimia_transport_benchmark(ion_exchange_1d_phreeqc ion-exchange-1d-phreeqc.cfg)
+endif()
+

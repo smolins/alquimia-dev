@@ -1,0 +1,36 @@
+DATABASE ion-exchange-phreeqc.dat
+
+# West inlet boundary condition
+SOLUTION 0
+  temp 25.0
+  units mol/L
+  pH 7.0
+  Na 9.4e-3
+  Ca 5.0e-4
+  Mg 2.13e-3
+  Cl 1.466e-2 charge
+
+# Initial domain condition + CEC = 750 eq/m^3 = 0.75 eq/L RV
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 7.0
+  Na 8.65e-2
+  Ca 1.82e-2
+  Mg 1.11e-2
+  Cl 1.451e-1 charge
+
+EXCHANGE 1
+  X 0.75
+  -equilibrate 1
+
+# East boundary condition
+SOLUTION 2
+  temp 25.0
+  units mol/L
+  pH 7.0
+  Na 8.65e-2
+  Ca 1.82e-2
+  Mg 1.11e-2
+  Cl 1.451e-1 charge
+END

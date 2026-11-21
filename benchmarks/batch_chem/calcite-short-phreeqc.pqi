@@ -1,0 +1,24 @@
+DATABASE calcite-phreeqc.dat
+
+# Short-time batch kinetic Calcite dissolution (k = 1e-9 mol/m^2/s, A = 100 m^2/m^3, VF = 0.2)
+RATES
+  Calcite
+  -start
+  10 rate = 1.0e-10 * (1.0 - 10^SI("Calcite"))
+  20 moles = rate * TIME
+  30 IF (moles > m) THEN moles = m
+  40 SAVE moles
+  -end
+
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 9.0 charge
+  C  1.0e-5
+  Ca 1.0e-5
+
+KINETICS 1
+  Calcite
+    -m0 5.4150647
+    -m  5.4150647
+END

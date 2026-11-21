@@ -1,0 +1,54 @@
+# Compact PHREEQC database matching benchmarks/batch_chem/ion-exchange-valocchi.dat
+SOLUTION_MASTER_SPECIES
+H       H+      -1.0  H       1.0079
+H(0)    H2      0.0   H
+H(1)    H+      -1.0  H
+E       e-      0.0   0.0     0.0
+O       H2O     0.0   O       15.9994
+O(0)    O2      0.0   O
+O(-2)   H2O     0.0   0.0
+Na      Na+     0.0   Na      22.9898
+Ca      Ca+2    0.0   Ca      40.0780
+Mg      Mg+2    0.0   Mg      24.3050
+Cl      Cl-     0.0   Cl      35.4527
+
+SOLUTION_SPECIES
+H+ = H+
+  -gamma 9.0 0.0
+e- = e-
+H2O = H2O
+H2O = OH- + H+
+  -log_k -13.9951
+  -gamma 3.5 0.041
+2H2O = O2 + 4H+ + 4e-
+  -log_k -85.9951
+2H+ + 2e- = H2
+  -log_k -3.15
+Na+ = Na+
+  -gamma 4.0 0.041
+Ca+2 = Ca+2
+  -gamma 6.0 0.041
+Mg+2 = Mg+2
+  -gamma 8.0 0.041
+Cl- = Cl-
+  -gamma 3.0 0.041
+
+PHASES
+Halite
+  NaCl = Na+ + Cl-
+  -log_k 1.5855
+  -vm 27.0150
+
+EXCHANGE_MASTER_SPECIES
+  X  X-
+
+EXCHANGE_SPECIES
+  X- = X-
+    -log_k 0.0
+  Na+ + X- = NaX
+    -log_k 0.0
+  Ca+2 + 2X- = CaX2
+    -log_k 0.5297366
+  Mg+2 + 2X- = MgX2
+    -log_k 0.7783250
+END

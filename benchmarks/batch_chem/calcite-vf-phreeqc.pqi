@@ -1,0 +1,24 @@
+DATABASE calcite-phreeqc.dat
+
+# Long-time batch kinetic Calcite dissolution with volume fraction evolution (1800 d)
+RATES
+  Calcite
+  -start
+  10 rate = 1.0e-10 * (1.0 - 10^SI("Calcite"))
+  20 moles = rate * TIME
+  30 IF (moles > m) THEN moles = m
+  40 SAVE moles
+  -end
+
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 4.18 charge
+  C  1.0e-2
+  Ca 1.0e-19
+
+KINETICS 1
+  Calcite
+    -m0 5.4150647
+    -m  5.4150647
+END

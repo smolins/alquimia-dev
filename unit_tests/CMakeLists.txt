@@ -1,3 +1,6 @@
 include(add_alquimia_unit_test)
 add_alquimia_unit_test(test_alquimia_c_utils_exe test_alquimia_c_utils.c)
+if (ALQUIMIA_HAVE_PHREEQC)
+  add_alquimia_unit_test(test_alquimia_phreeqc_exe test_alquimia_phreeqc.c)
+endif()
 
