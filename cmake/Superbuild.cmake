@@ -16,55 +16,60 @@ set(COMMON_CMAKE_ARGS
     -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
     -DCMAKE_Fortran_COMPILER=${CMAKE_Fortran_COMPILER}
     -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    -DCMAKE_BUILD_RPATH=${INSTALL_DIR}/lib
 )
-
-# Detect system dependencies to avoid unnecessary downloads
-find_package(HDF5 QUIET)
-if(HDF5_FOUND)
-  message(STATUS "Found system HDF5: ${HDF5_INCLUDE_DIRS}")
-  set(PETSC_HDF5_ARGS "--with-hdf5=1")
-else()
-  message(STATUS "HDF5 not found, will be downloaded by PETSc")
-  if(ALQUIMIA_BUILD_STANDALONE_ENGINES)
-    set(PETSC_HDF5_ARGS "--download-hdf5=1" "--with-hdf5-fortran-bindings=1")
-  else()
-    set(PETSC_HDF5_ARGS "--download-hdf5=1")
-  endif()
-endif()
-
-find_package(BLAS QUIET)
-find_package(LAPACK QUIET)
-if(BLAS_FOUND AND LAPACK_FOUND AND FALSE)
-  message(STATUS "Found system BLAS/LAPACK")
-  set(PETSC_BLASLAPACK_ARGS "")
-else()
-  message(STATUS "BLAS/LAPACK not found, will be downloaded by PETSc")
-  set(PETSC_BLASLAPACK_ARGS "--download-fblaslapack=1")
-endif()
-
-if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-  set(PETSC_DEBUG_ARG "--with-debugging=1")
-else()
-  set(PETSC_DEBUG_ARG "--with-debugging=0")
-endif()
-
-if (XSDK_WITH_PFLOTRAN OR XSDK_WITH_CRUNCHFLOW)
-# PETSc
-ExternalProject_Add(petsc
-    GIT_REPOSITORY https://gitlab.com/petsc/petsc.git
-    GIT_TAG v3.20.0
-    PREFIX ${CMAKE_BINARY_DIR}/external/petsc
-    BUILD_IN_SOURCE 1
-    UPDATE_DISCONNECTED 1
-    CONFIGURE_COMMAND /usr/bin/python3.10 ./configure --prefix=${INSTALL_DIR} --with-mpi=1 ${PETSC_DEBUG_ARG} --with-shared-libraries=1 ${PETSC_HDF5_ARGS} ${PETSC_BLASLAPACK_ARGS}
-    BUILD_COMMAND make
-    INSTALL_COMMAND make install
-)
-endif()
-
 
 if (NOT XSDK_WITH_PFLOTRAN AND NOT XSDK_WITH_CRUNCHFLOW AND NOT XSDK_WITH_PHREEQC)
   message(FATAL_ERROR "At least one chemistry engine must be enabled (XSDK_WITH_PFLOTRAN, XSDK_WITH_CRUNCHFLOW, or XSDK_WITH_PHREEQC).")
+endif()
+
+if (XSDK_WITH_PFLOTRAN OR XSDK_WITH_CRUNCHFLOW)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+  # Detect system dependencies to avoid unnecessary downloads
+  find_package(HDF5 QUIET)
+  if(HDF5_FOUND)
+    message(STATUS "Found system HDF5: ${HDF5_INCLUDE_DIRS}")
+    set(PETSC_HDF5_ARGS "--with-hdf5=1")
+  else()
+    message(STATUS "HDF5 not found, will be downloaded by PETSc")
+    if(ALQUIMIA_BUILD_STANDALONE_ENGINES)
+      set(PETSC_HDF5_ARGS "--download-hdf5=1" "--with-hdf5-fortran-bindings=1")
+    else()
+      set(PETSC_HDF5_ARGS "--download-hdf5=1")
+    endif()
+  endif()
+
+  find_package(BLAS QUIET)
+  find_package(LAPACK QUIET)
+  # TODO: System BLAS/LAPACK detection is temporarily disabled (AND FALSE) to
+  # force PETSc to build fblaslapack and avoid linking issues with standalone engines.
+  if(BLAS_FOUND AND LAPACK_FOUND AND FALSE)
+    message(STATUS "Found system BLAS/LAPACK")
+    set(PETSC_BLASLAPACK_ARGS "")
+  else()
+    message(STATUS "BLAS/LAPACK not found, will be downloaded by PETSc")
+    set(PETSC_BLASLAPACK_ARGS "--download-fblaslapack=1")
+  endif()
+
+  if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(PETSC_DEBUG_ARG "--with-debugging=1")
+  else()
+    set(PETSC_DEBUG_ARG "--with-debugging=0")
+  endif()
+
+  # PETSc
+  ExternalProject_Add(petsc
+      GIT_REPOSITORY https://gitlab.com/petsc/petsc.git
+      GIT_TAG v3.20.0
+      PREFIX ${CMAKE_BINARY_DIR}/external/petsc
+      BUILD_IN_SOURCE 1
+      UPDATE_DISCONNECTED 1
+      CONFIGURE_COMMAND ${Python3_EXECUTABLE} ./configure --prefix=${INSTALL_DIR} --with-mpi=1 ${PETSC_DEBUG_ARG} --with-shared-libraries=1 ${PETSC_HDF5_ARGS} ${PETSC_BLASLAPACK_ARGS}
+      BUILD_COMMAND make
+      INSTALL_COMMAND make install
+  )
 endif()
 
 set(ALQUIMIA_DEPS)
@@ -165,7 +170,7 @@ if (XSDK_WITH_CRUNCHFLOW)
       CONFIGURE_COMMAND ""
       UPDATE_DISCONNECTED 1
       PATCH_COMMAND git apply --check source/MakefileForAlquimia.patch && git apply source/MakefileForAlquimia.patch || echo "Patch already applied or failed"
-      BUILD_COMMAND make -C source libcrunchchem.a PETSC_DIR=${INSTALL_DIR} PETSC_ARCH=""
+      BUILD_COMMAND make -j1 -C source libcrunchchem.a PETSC_DIR=${INSTALL_DIR} PETSC_ARCH=""
       BUILD_IN_SOURCE 1
       INSTALL_COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/source/libcrunchchem.a ${INSTALL_DIR}/lib/libcrunchchem.a
               COMMAND ${CMAKE_COMMAND} -E make_directory ${INSTALL_DIR}/include/crunchflow
@@ -185,8 +190,8 @@ if (XSDK_WITH_CRUNCHFLOW)
         PREFIX ${CMAKE_BINARY_DIR}/external/crunchflow_standalone
         CONFIGURE_COMMAND ""
         UPDATE_DISCONNECTED 1
-        PATCH_COMMAND sed -i "s/chkopts//g" source/Makefile
-        BUILD_COMMAND make -C source CrunchMain PETSC_DIR=${INSTALL_DIR} PETSC_ARCH=""
+        PATCH_COMMAND perl -pi -e "s/chkopts//g" source/Makefile
+        BUILD_COMMAND make -j1 -C source CrunchMain PETSC_DIR=${INSTALL_DIR} PETSC_ARCH=""
         BUILD_IN_SOURCE 1
         INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory ${INSTALL_DIR}/bin
                 COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/source/CrunchTope ${INSTALL_DIR}/bin/crunchflow
@@ -202,14 +207,13 @@ if (XSDK_WITH_PHREEQC)
       GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqcrm.git
       GIT_TAG v3.9.0
       PREFIX ${CMAKE_BINARY_DIR}/external/phreeqcrm
-      PATCH_COMMAND find . -name "CMakeLists.txt" -exec sed -i "s/cmake_minimum_required(VERSION .*)/cmake_minimum_required(VERSION 3.14)/g" {} +
       CMAKE_ARGS
           ${COMMON_CMAKE_ARGS}
           -DBUILD_SHARED_LIBS=OFF
           -DPHREEQCRM_BUILD_MPI=OFF
-          -DPHREEQCRM_DISABLE_CPP11=OFF
+          -DPHREEQCRM_DISABLE_OPENMP=ON
           -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-          -DBUILD_TESTING=OFF
+          -DCMAKE_INSTALL_LIBDIR=lib
   )
   if (ALQUIMIA_BUILD_STANDALONE_ENGINES)
     ExternalProject_Add(phreeqc_standalone
@@ -233,6 +237,15 @@ else()
   list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_PHREEQC=OFF)
 endif()
 
+# Dynamic configuration arguments for PETSc forwarding
+set(ALQUIMIA_CORE_PETSC_ARGS)
+if (XSDK_WITH_PFLOTRAN OR XSDK_WITH_CRUNCHFLOW)
+  set(ALQUIMIA_CORE_PETSC_ARGS
+      -DPETSC_DIR=${INSTALL_DIR}
+      -DPETSC_ARCH=.
+  )
+endif()
+
 # Alquimia itself
 ExternalProject_Add(alquimia_core
     DEPENDS ${ALQUIMIA_DEPS}
@@ -242,8 +255,7 @@ ExternalProject_Add(alquimia_core
     CMAKE_ARGS
         ${COMMON_CMAKE_ARGS}
         ${ALQUIMIA_EXTRA_ARGS}
-        -DPETSC_DIR=${INSTALL_DIR}
-        -DPETSC_ARCH=.
+        ${ALQUIMIA_CORE_PETSC_ARGS}
         -DALQUIMIA_SUPERBUILD=OFF
 )
 
@@ -251,7 +263,7 @@ ExternalProject_Add(alquimia_core
 # We remove the dependency on alquimia_core so that 'make test' doesn't 
 # trigger a re-check of all dependencies.
 add_custom_target(test
-    COMMAND ${CMAKE_COMMAND} -E env LD_LIBRARY_PATH=${INSTALL_DIR}/lib:$ENV{LD_LIBRARY_PATH} ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}/alquimia-build --target test
+    COMMAND ${CMAKE_COMMAND} -E env LD_LIBRARY_PATH=${INSTALL_DIR}/lib:$ENV{LD_LIBRARY_PATH} DYLD_LIBRARY_PATH=${INSTALL_DIR}/lib:$ENV{DYLD_LIBRARY_PATH} ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}/alquimia-build --target test
 )
 
 # Rule to install the contents of the local install directory to the final destination

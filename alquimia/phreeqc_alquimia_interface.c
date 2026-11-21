@@ -6,6 +6,7 @@
 #include "alquimia/alquimia_constants.h"
 #include "RM_interface_C.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
