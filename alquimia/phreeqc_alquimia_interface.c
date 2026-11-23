@@ -5,6 +5,10 @@
 #include "alquimia/alquimia_util.h"
 #include "alquimia/alquimia_constants.h"
 #include "RM_interface_C.h"
+/* Name the union in IPhreeqc's VAR struct: anonymous unions are not valid C99
+ * and are rejected by -pedantic-errors. */
+#define NO_NAMELESS_UNION
+#include "IPhreeqc.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -118,268 +122,12 @@ static bool EndsWithGasSuffix(const char* name) {
   return (strcmp(tail, "(g)") == 0 || strcmp(tail, "(G)") == 0);
 }
 
-/* Dynamic table of <element> -> <master_species> parsed from SOLUTION_MASTER_SPECIES */
-typedef struct {
-  char** elements;
-  char** species;
-  int count;
-  int cap;
-} PhreeqcMasterSpeciesTable;
-
-static void FreeMasterSpeciesTable(PhreeqcMasterSpeciesTable* tbl) {
-  if (tbl == NULL) return;
-  for (int i = 0; i < tbl->count; ++i) {
-    free(tbl->elements[i]);
-    free(tbl->species[i]);
-  }
-  free(tbl->elements);
-  free(tbl->species);
-  tbl->elements = NULL;
-  tbl->species = NULL;
-  tbl->count = 0;
-  tbl->cap = 0;
-}
-
-static bool SetMasterSpeciesEntry(PhreeqcMasterSpeciesTable* tbl,
-                                  const char* element,
-                                  const char* species) {
-  for (int i = 0; i < tbl->count; ++i) {
-    if (strcmp(tbl->elements[i], element) == 0) {
-      char* dup = AlquimiaStringDup(species);
-      if (dup == NULL) return false;
-      free(tbl->species[i]);
-      tbl->species[i] = dup;
-      return true;
-    }
-  }
-  if (tbl->count == tbl->cap) {
-    int new_cap = (tbl->cap > 0) ? (tbl->cap * 2) : 64;
-    char** new_elems = (char**)realloc(tbl->elements, (size_t)new_cap * sizeof(char*));
-    if (new_elems == NULL) return false;
-    tbl->elements = new_elems;
-    char** new_specs = (char**)realloc(tbl->species, (size_t)new_cap * sizeof(char*));
-    if (new_specs == NULL) return false;
-    tbl->species = new_specs;
-    tbl->cap = new_cap;
-  }
-  tbl->elements[tbl->count] = AlquimiaStringDup(element);
-  tbl->species[tbl->count] = AlquimiaStringDup(species);
-  if (tbl->elements[tbl->count] == NULL || tbl->species[tbl->count] == NULL) {
-    free(tbl->elements[tbl->count]);
-    free(tbl->species[tbl->count]);
-    return false;
-  }
-  tbl->count++;
-  return true;
-}
-
-static const char* LookupMasterSpecies(const PhreeqcMasterSpeciesTable* tbl,
-                                       const char* element) {
-  if (tbl == NULL || element == NULL) return NULL;
-  for (int i = 0; i < tbl->count; ++i) {
-    if (strcmp(tbl->elements[i], element) == 0) {
-      return tbl->species[i];
-    }
-  }
-  return NULL;
-}
-
-/* Top-level PHREEQC input keywords (from PHREEQC Keywords.h) that delimit data blocks */
-static bool IsPhreeqcBlockKeyword(const char* tok) {
-  static const char* const kKeywords[] = {
-      "ADVECTION",
-      "CALCULATE_VALUES",
-      "COPY",
-      "DATABASE",
-      "DELETE",
-      "DUMP",
-      "END",
-      "EQUILIBRIUM_PHASES",
-      "EQUILIBRIUM_PHASES_MIX",
-      "EQUILIBRIUM_PHASES_MODIFY",
-      "EQUILIBRIUM_PHASES_RAW",
-      "EXCHANGE",
-      "EXCHANGE_MASTER_SPECIES",
-      "EXCHANGE_MIX",
-      "EXCHANGE_MODIFY",
-      "EXCHANGE_RAW",
-      "EXCHANGE_SPECIES",
-      "GAS_BINARY_PARAMETERS",
-      "GAS_PHASE",
-      "GAS_PHASE_MIX",
-      "GAS_PHASE_MODIFY",
-      "GAS_PHASE_RAW",
-      "INCLUDE$",
-      "INCREMENTAL_REACTIONS",
-      "INVERSE_MODELING",
-      "ISOTOPES",
-      "ISOTOPE_ALPHAS",
-      "ISOTOPE_RATIOS",
-      "KINETICS",
-      "KINETICS_MIX",
-      "KINETICS_MODIFY",
-      "KINETICS_RAW",
-      "KNOBS",
-      "LLNL_AQUEOUS_MODEL_PARAMETERS",
-      "MEAN_GAMMAS",
-      "MIX",
-      "MIX_RAW",
-      "NAMED_EXPRESSIONS",
-      "PHASES",
-      "PITZER",
-      "PPASSEMBLAGE_MIX",
-      "PRINT",
-      "RATES",
-      "RATE_PARAMETERS_HERMANSKA",
-      "RATE_PARAMETERS_PK",
-      "RATE_PARAMETERS_SVD",
-      "REACTION",
-      "REACTION_MODIFY",
-      "REACTION_PRESSURE",
-      "REACTION_PRESSURE_MODIFY",
-      "REACTION_PRESSURE_RAW",
-      "REACTION_RAW",
-      "REACTION_TEMPERATURE",
-      "REACTION_TEMPERATURE_MODIFY",
-      "REACTION_TEMPERATURE_RAW",
-      "RUN_CELLS",
-      "SAVE",
-      "SELECTED_OUTPUT",
-      "SIT",
-      "SOLID_SOLUTIONS",
-      "SOLID_SOLUTIONS_MODIFY",
-      "SOLID_SOLUTIONS_RAW",
-      "SOLUTION",
-      "SOLUTION_MASTER_SPECIES",
-      "SOLUTION_MIX",
-      "SOLUTION_MODIFY",
-      "SOLUTION_RAW",
-      "SOLUTION_SPECIES",
-      "SOLUTION_SPREAD",
-      "SSASSEMBLAGE_MIX",
-      "SURFACE",
-      "SURFACE_MASTER_SPECIES",
-      "SURFACE_MIX",
-      "SURFACE_MODIFY",
-      "SURFACE_RAW",
-      "SURFACE_SPECIES",
-      "TITLE",
-      "TRANSPORT",
-      "USE",
-      "USER_GRAPH",
-      "USER_PRINT",
-      "USER_PUNCH",
-  };
-  for (size_t i = 0; i < sizeof(kKeywords) / sizeof(kKeywords[0]); ++i) {
-    if (AlquimiaCaseInsensitiveStringCompare(tok, kKeywords[i])) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/* Parse all SOLUTION_MASTER_SPECIES blocks from PHREEQC database/input text */
-static void ParseMasterSpeciesFromText(const char* text,
-                                       PhreeqcMasterSpeciesTable* tbl) {
-  if (text == NULL || tbl == NULL) return;
-  bool in_master = false;
-  const char* line = text;
-  while (*line != '\0') {
-    const char* eol = strchr(line, '\n');
-    size_t phys_len = (eol != NULL) ? (size_t)(eol - line) : strlen(line);
-
-    /* Strip '#' comment and trailing CR on the physical line */
-    size_t clean_len = phys_len;
-    for (size_t i = 0; i < phys_len; ++i) {
-      if (line[i] == '#') {
-        clean_len = i;
-        break;
-      }
-    }
-    while (clean_len > 0 && line[clean_len - 1] == '\r') {
-      --clean_len;
-    }
-
-    /* Process ';'-separated logical statements within the physical line */
-    const char* stmt = line;
-    const char* phys_end = line + clean_len;
-    while (stmt <= phys_end) {
-      const char* semi = (const char*)memchr(stmt, ';', (size_t)(phys_end - stmt));
-      const char* stmt_end = (semi != NULL) ? semi : phys_end;
-
-      const char* p = stmt;
-      while (p < stmt_end && isspace((unsigned char)*p)) ++p;
-      if (p < stmt_end) {
-        const char* t1_start = p;
-        while (p < stmt_end && !isspace((unsigned char)*p)) ++p;
-        size_t t1_len = (size_t)(p - t1_start);
-        char tok1[128];
-        if (t1_len > 0 && t1_len < sizeof(tok1)) {
-          memcpy(tok1, t1_start, t1_len);
-          tok1[t1_len] = '\0';
-
-          if (AlquimiaCaseInsensitiveStringCompare(tok1, "SOLUTION_MASTER_SPECIES")) {
-            in_master = true;
-          } else if (IsPhreeqcBlockKeyword(tok1)) {
-            in_master = false;
-          } else if (in_master && tok1[0] != '-') {
-            while (p < stmt_end && isspace((unsigned char)*p)) ++p;
-            const char* t2_start = p;
-            while (p < stmt_end && !isspace((unsigned char)*p)) ++p;
-            size_t t2_len = (size_t)(p - t2_start);
-            char tok2[128];
-            if (t2_len > 0 && t2_len < sizeof(tok2)) {
-              memcpy(tok2, t2_start, t2_len);
-              tok2[t2_len] = '\0';
-              SetMasterSpeciesEntry(tbl, tok1, tok2);
-            }
-          }
-        }
-      }
-
-      if (semi == NULL) break;
-      stmt = semi + 1;
-    }
-
-    if (eol == NULL) break;
-    line = eol + 1;
-  }
-}
-
-static void ParseMasterSpeciesFromFile(const char* filepath,
-                                       PhreeqcMasterSpeciesTable* tbl) {
-  if (filepath == NULL || tbl == NULL) return;
-  FILE* fp = fopen(filepath, "rb");
-  if (fp == NULL) return;
-  if (fseek(fp, 0, SEEK_END) != 0) {
-    fclose(fp);
-    return;
-  }
-  long flen = ftell(fp);
-  if (flen < 0 || fseek(fp, 0, SEEK_SET) != 0) {
-    fclose(fp);
-    return;
-  }
-  char* buf = (char*)malloc((size_t)flen + 1);
-  if (buf == NULL) {
-    fclose(fp);
-    return;
-  }
-  size_t nread = fread(buf, 1, (size_t)flen, fp);
-  fclose(fp);
-  buf[nread] = '\0';
-  ParseMasterSpeciesFromText(buf, tbl);
-  free(buf);
-}
-
 /* Read a PHREEQC input file, extract any top-level DATABASE directive (resolving
  * paths relative to input_filename's directory so the same file works in both
  * standalone PHREEQC and PhreeqcRM), load the database via RM_LoadDatabase,
- * record SOLUTION_MASTER_SPECIES definitions, and execute the remaining input
- * via RM_RunString. */
+ * and execute the remaining input via RM_RunString. */
 static int LoadDatabaseAndRunInputFile(int rm_id,
                                        const char* input_filename,
-                                       PhreeqcMasterSpeciesTable* master_table,
                                        AlquimiaEngineStatus* status) {
   FILE* fp = fopen(input_filename, "rb");
   if (fp == NULL) {
@@ -517,26 +265,7 @@ static int LoadDatabaseAndRunInputFile(int rm_id,
     }
   } else if (has_inline_master_species) {
     /* Self-contained PHREEQC file defining its own SOLUTION_MASTER_SPECIES */
-    int rm_status = RM_LoadDatabase(rm_id, input_filename);
-    if (rm_status < 0) {
-      FreeStringBuffer(&cleaned_input);
-      status->error = rm_status;
-      snprintf(status->message, kAlquimiaMaxStringLength,
-               "phreeqc_alquimia_setup: RM_LoadDatabase failed for self-contained '%s'.",
-               input_filename);
-      return rm_status;
-    }
-    int run_status = RM_RunString(rm_id, 1, 1, 1, cleaned_input.data);
-    if (run_status >= 0) {
-      ParseMasterSpeciesFromText(cleaned_input.data, master_table);
-    }
-    FreeStringBuffer(&cleaned_input);
-    if (run_status < 0) {
-      status->error = run_status;
-      snprintf(status->message, kAlquimiaMaxStringLength,
-               "phreeqc_alquimia_setup: RM_RunString failed for '%s'.", input_filename);
-    }
-    return run_status;
+    snprintf(resolved_db, sizeof(resolved_db), "%s", input_filename);
   } else {
     /* Default to phreeqc.dat in input_dir or CWD */
     if (input_dir[0] != '\0') {
@@ -560,12 +289,8 @@ static int LoadDatabaseAndRunInputFile(int rm_id,
              "phreeqc_alquimia_setup: RM_LoadDatabase failed for '%s'.", resolved_db);
     return db_status;
   }
-  ParseMasterSpeciesFromFile(resolved_db, master_table);
 
   int run_status = RM_RunString(rm_id, 1, 1, 1, cleaned_input.data);
-  if (run_status >= 0) {
-    ParseMasterSpeciesFromText(cleaned_input.data, master_table);
-  }
   FreeStringBuffer(&cleaned_input);
   if (run_status < 0) {
     status->error = run_status;
@@ -574,6 +299,94 @@ static int LoadDatabaseAndRunInputFile(int rm_id,
     return run_status;
   }
 
+  return 0;
+}
+
+/* Identify the primary (master) species of each component by asking PHREEQC.
+ * A primary master species is defined by an identity reaction (e.g. CO3-2 = CO3-2),
+ * so its log K is 0, and it contains exactly one element besides H and O. PHREEQC
+ * always uses H+ for H and H2O for O. The query runs once on the Utility instance,
+ * which already holds the database and input definitions. Fills
+ * engine->primary_species_idx (-1 for H2O and Charge). */
+static int FindPrimarySpecies(PhreeqcRMEngineState* engine,
+                              char* const* species_names,
+                              AlquimiaEngineStatus* status) {
+  int util_id = RM_GetIPhreeqcId(engine->rm_id, RM_GetThreadCount(engine->rm_id) + 1);
+  PhreeqcStringBuffer input;
+  if (util_id < 0 || !InitStringBuffer(&input, 4096)) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_setup: Unable to access the PhreeqcRM Utility instance.");
+    return -1;
+  }
+
+  /* For species i, punch the element it is the primary species of, or "" */
+  bool ok = AppendFormat(&input, "SELECTED_OUTPUT 334\n  -reset false\nUSER_PUNCH 334\n  -start\n");
+  int line_no = 10;
+  for (int i = 0; i < engine->total_species && ok; ++i) {
+    const char* sp = species_names[i];
+    const char* not_h_o =
+        "(elt$(j) <> \"H\" AND elt$(j) <> \"O\" AND elt$(j) <> \"charge\")";
+    ok = AppendFormat(&input,
+                      "%d t$ = SPECIES_FORMULA$(\"%s\", cnt, elt$, coef)\n"
+                      "%d e$ = \"\"\n"
+                      "%d k = 0\n"
+                      "%d FOR j = 1 TO cnt\n"
+                      "%d IF %s THEN k = k + 1\n"
+                      "%d IF %s THEN e$ = elt$(j)\n"
+                      "%d NEXT j\n"
+                      "%d IF (k <> 1 OR ABS(LK_SPECIES(\"%s\")) > 1e-12) THEN e$ = \"\"\n"
+                      "%d PUNCH e$\n",
+                      line_no, sp, line_no + 1, line_no + 2, line_no + 3,
+                      line_no + 4, not_h_o, line_no + 5, not_h_o, line_no + 6,
+                      line_no + 7, sp, line_no + 8);
+    line_no += 10;
+  }
+  ok = ok && AppendFormat(&input, "  -end\nSOLUTION 1\nEND\n");
+
+  if (!ok || RunString(util_id, input.data) != 0) {
+    FreeStringBuffer(&input);
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_setup: Primary species query failed: %s",
+             ok ? GetErrorString(util_id) : "out of memory");
+    return -1;
+  }
+  FreeStringBuffer(&input);
+  SetCurrentSelectedOutputUserNumber(util_id, 334);
+
+  for (int c = 0; c < engine->num_primary; ++c) {
+    const char* comp = engine->primary_names[c];
+    int match = -1;
+    int num_matches = 0;
+    for (int i = 0; i < engine->total_species; ++i) {
+      bool is_primary;
+      if (strcmp(comp, "H") == 0) {
+        is_primary = (strcmp(species_names[i], "H+") == 0);
+      } else if (strcmp(comp, "O") == 0) {
+        is_primary = (strcmp(species_names[i], "H2O") == 0);
+      } else {
+        int vtype = TT_EMPTY;
+        double dval = 0.0;
+        char sval[256] = "";
+        GetSelectedOutputValue2(util_id, 1, i, &vtype, &dval, sval, sizeof(sval));
+        is_primary = (vtype == TT_STRING && strcmp(sval, comp) == 0);
+      }
+      if (is_primary) {
+        match = i;
+        ++num_matches;
+      }
+    }
+    bool has_no_species = (strcmp(comp, "Charge") == 0 || strcmp(comp, "H2O") == 0);
+    if (!has_no_species && num_matches != 1) {
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "phreeqc_alquimia_setup: Found %d primary species for component '%s' (expected 1).",
+               num_matches, comp);
+      return -1;
+    }
+    engine->primary_species_idx[c] = has_no_species ? -1 : match;
+  }
   return 0;
 }
 
@@ -979,12 +792,10 @@ void phreeqc_alquimia_setup(const char* input_filename,
   /* Save aqueous species concentrations and molalities/gammas */
   RM_SetSpeciesSaveOn(engine->rm_id, 1);
 
-  /* Load thermodynamic database, record SOLUTION_MASTER_SPECIES definitions, and
-   * execute input file definitions on workers, InitialPhreeqc, and Utility instances. */
-  PhreeqcMasterSpeciesTable master_table = {NULL, NULL, 0, 0};
-  int rm_status = LoadDatabaseAndRunInputFile(engine->rm_id, input_filename, &master_table, status);
+  /* Load thermodynamic database and execute input file definitions on
+   * workers, InitialPhreeqc, and Utility instances. */
+  int rm_status = LoadDatabaseAndRunInputFile(engine->rm_id, input_filename, status);
   if (rm_status < 0) {
-    FreeMasterSpeciesTable(&master_table);
     RM_Destroy(engine->rm_id);
     FreePhreeqcEngineState(engine);
     return;
@@ -996,7 +807,6 @@ void phreeqc_alquimia_setup(const char* input_filename,
     status->error = engine->num_primary;
     snprintf(status->message, kAlquimiaMaxStringLength,
              "phreeqc_alquimia_setup: RM_FindComponents failed.");
-    FreeMasterSpeciesTable(&master_table);
     RM_Destroy(engine->rm_id);
     FreePhreeqcEngineState(engine);
     return;
@@ -1016,7 +826,7 @@ void phreeqc_alquimia_setup(const char* input_filename,
     }
   }
 
-  /* 2. Aqueous species partitioning using SOLUTION_MASTER_SPECIES from the database */
+  /* 2. Aqueous species partitioning into primary (master) and secondary species */
   engine->total_species = RM_GetSpeciesCount(engine->rm_id);
   if (engine->total_species < 0) engine->total_species = 0;
   if (engine->total_species > 0) {
@@ -1028,17 +838,15 @@ void phreeqc_alquimia_setup(const char* input_filename,
       all_sp_names[i] = AlquimiaStringDup(name_buf);
     }
 
+    if (FindPrimarySpecies(engine, all_sp_names, status) < 0) {
+      FreeStringArray(&all_sp_names, engine->total_species);
+      free(claimed);
+      RM_Destroy(engine->rm_id);
+      FreePhreeqcEngineState(engine);
+      return;
+    }
     for (int c = 0; c < engine->num_primary; ++c) {
-      const char* master_sp = LookupMasterSpecies(&master_table, engine->primary_names[c]);
-      if (master_sp != NULL) {
-        for (int i = 0; i < engine->total_species; ++i) {
-          if (!claimed[i] && strcmp(all_sp_names[i], master_sp) == 0) {
-            engine->primary_species_idx[c] = i;
-            claimed[i] = true;
-            break;
-          }
-        }
-      }
+      if (engine->primary_species_idx[c] >= 0) claimed[engine->primary_species_idx[c]] = true;
     }
 
     int sec_count = 0;
@@ -1061,7 +869,6 @@ void phreeqc_alquimia_setup(const char* input_filename,
   } else {
     engine->num_aqueous_complexes = 0;
   }
-  FreeMasterSpeciesTable(&master_table);
 
   /* 3. Gas component names */
   engine->num_gases = RM_GetGasComponentsCount(engine->rm_id);
@@ -1458,7 +1265,6 @@ void phreeqc_alquimia_getauxiliaryoutput(void* pft_engine_state,
                                          AlquimiaState* state,
                                          AlquimiaAuxiliaryData* aux_data,
                                          AlquimiaAuxiliaryOutputData* aux_out,
-                                         int natural_id,
                                          AlquimiaEngineStatus* status) {
   (void)props;
   (void)state;
@@ -1469,13 +1275,6 @@ void phreeqc_alquimia_getauxiliaryoutput(void* pft_engine_state,
              "phreeqc_alquimia_getauxiliaryoutput: engine_state pointer is NULL.");
     return;
   }
-  if (natural_id < 0) {
-    status->error = kAlquimiaErrorEngineIntegrity;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_getauxiliaryoutput: natural_id (%d) must be non-negative.",
-             natural_id);
-    return;
-  }
   if (aux_out == NULL) {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
@@ -1484,22 +1283,6 @@ void phreeqc_alquimia_getauxiliaryoutput(void* pft_engine_state,
   }
   void** pft_engine_state_ptr = (void**)pft_engine_state;
   PhreeqcRMEngineState* engine = (PhreeqcRMEngineState*)(*pft_engine_state_ptr);
-
-  /* Validate that a state exists for natural_id (or cold-start condition at t = 0) */
-  int rm_status = RM_StateApply(engine->rm_id, natural_id);
-  if (rm_status < 0) {
-    if (aux_data != NULL && aux_data->aux_ints.size > 0 &&
-        aux_data->aux_ints.data != NULL && aux_data->aux_ints.data[0] < 0) {
-      rm_status = RM_StateApply(engine->rm_id, aux_data->aux_ints.data[0]);
-    }
-    if (rm_status < 0) {
-      status->error = rm_status;
-      snprintf(status->message, kAlquimiaMaxStringLength,
-               "phreeqc_alquimia_getauxiliaryoutput: RM_StateApply failed for natural_id %d.",
-               natural_id);
-      return;
-    }
-  }
 
   /* Unpack per-cell auxiliary output snapshot captured after ProcessCondition / ReactionStep */
   if (aux_data == NULL || aux_data->aux_doubles.data == NULL ||

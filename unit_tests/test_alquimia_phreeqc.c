@@ -344,7 +344,7 @@ static void test_LifecycleAndMasterSpeciesMapping(void) {
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
   ALQUIMIA_ASSERT(status.converged == true);
 
-  chem.GetAuxiliaryOutput(&engine_state, &props, &state, &aux_data, &aux_out, 0, &status);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state, &aux_data, &aux_out, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
 
   /* At pH ~ 8 with C_tot = 2e-3 M, HCO3- (~1.9e-3 m) >> CO3-2 (~1e-5 m) */
@@ -432,7 +432,7 @@ static void test_ColdStartAndPorosityScaling(void) {
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
 
   /* Call GetAuxiliaryOutput BEFORE any ReactionStepOperatorSplit (cold-start t=0) */
-  chem.GetAuxiliaryOutput(&engine_state, &props, &state_a, &aux_a, &out_a, 0, &status);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state_a, &aux_a, &out_a, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
   ALQUIMIA_ASSERT(out_a.pH > 7.0 && out_a.pH < 10.5);
   ALQUIMIA_ASSERT(fabs(out_a.mineral_saturation_index.data[0]) < 1.0e-6);
@@ -446,7 +446,7 @@ static void test_ColdStartAndPorosityScaling(void) {
   state_b.aqueous_pressure = 101325.0;
   chem.ProcessCondition(&engine_state, &cond, &props, &state_b, &aux_b, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
-  chem.GetAuxiliaryOutput(&engine_state, &props, &state_b, &aux_b, &out_b, 1, &status);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state_b, &aux_b, &out_b, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
   ALQUIMIA_ASSERT(fabs(out_a.pH - out_b.pH) < 0.05);
 
@@ -459,6 +459,85 @@ static void test_ColdStartAndPorosityScaling(void) {
   FreeAlquimiaState(&state_b);
   FreeAlquimiaState(&state_a);
   FreeAlquimiaProperties(&props);
+  FreeAlquimiaEngineStatus(&status);
+}
+
+/* 2b. Test that a master species defined in an INCLUDE$ file is found as primary */
+static void test_MasterSpeciesFromIncludeFile(void) {
+  printf("  Running test_MasterSpeciesFromIncludeFile...\n");
+  const char* include_dat =
+      "SOLUTION_MASTER_SPECIES\n"
+      "Tr      Tr+     0.0   Tr      1.0\n"
+      "SOLUTION_SPECIES\n"
+      "Tr+ = Tr+\n"
+      "Tr+ + Cl- = TrCl\n"
+      "  -log_k 0.5\n";
+  ALQUIMIA_ASSERT(WriteTextFile("ut_include_tr.dat", include_dat));
+  const char* pqi =
+      "DATABASE ut_phreeqc_db.dat\n"
+      "INCLUDE$ ut_include_tr.dat\n"
+      "SOLUTION 1\n"
+      "  units mol/L\n"
+      "  pH 7.0\n"
+      "  Na 1.0e-3\n"
+      "  Tr 1.0e-4\n"
+      "  Cl 1.1e-3 charge\n"
+      "END\n";
+  ALQUIMIA_ASSERT(WriteTextFile("ut_include.pqi", pqi));
+
+  AlquimiaInterface chem;
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+  CreateAlquimiaInterface("phreeqc", &chem, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  void* engine_state = NULL;
+  AlquimiaSizes sizes;
+  AlquimiaEngineFunctionality func;
+  chem.Setup("ut_include.pqi", true, &engine_state, &sizes, &func, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  AlquimiaProblemMetaData meta;
+  AllocateAlquimiaProblemMetaData(&sizes, &meta);
+  chem.GetProblemMetaData(&engine_state, &meta, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  int idx_tr = FindMetadataIndex(&meta.primary_names, "Tr");
+  ALQUIMIA_ASSERT(idx_tr >= 0);
+
+  AlquimiaProperties props;
+  AlquimiaState state;
+  AlquimiaAuxiliaryData aux_data;
+  AlquimiaAuxiliaryOutputData aux_out;
+  AlquimiaGeochemicalCondition cond;
+  AllocateAlquimiaProperties(&sizes, &props);
+  AllocateAlquimiaState(&sizes, &state);
+  AllocateAlquimiaAuxiliaryData(&sizes, &aux_data);
+  AllocateAlquimiaAuxiliaryOutputData(&sizes, &aux_out);
+  AllocateAlquimiaGeochemicalCondition(strlen("1"), 0, 0, &cond);
+  strcpy(cond.name, "1");
+
+  props.volume = 1.0;
+  props.saturation = 1.0;
+  state.water_density = 1000.0;
+  state.porosity = 0.5;
+  state.temperature = 25.0;
+  state.aqueous_pressure = 101325.0;
+  chem.ProcessCondition(&engine_state, &cond, &props, &state, &aux_data, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state, &aux_data, &aux_out, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  /* Tr+ is the primary species of Tr: most of the 1e-4 M stays as the free ion */
+  double tr_free = aux_out.primary_free_ion_concentration.data[idx_tr];
+  ALQUIMIA_ASSERT(tr_free > 5.0e-5 && tr_free < 1.0e-4);
+
+  chem.Shutdown(&engine_state, &status);
+  FreeAlquimiaGeochemicalCondition(&cond);
+  FreeAlquimiaAuxiliaryOutputData(&aux_out);
+  FreeAlquimiaAuxiliaryData(&aux_data);
+  FreeAlquimiaState(&state);
+  FreeAlquimiaProperties(&props);
+  FreeAlquimiaProblemMetaData(&meta);
   FreeAlquimiaEngineStatus(&status);
 }
 
@@ -551,9 +630,9 @@ static void test_MultiCellIsolationAndNaturalIdZero(void) {
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
 
   /* Query GetAuxiliaryOutput in reverse order (cell 0 AFTER cell 1 ran!) */
-  chem.GetAuxiliaryOutput(&engine_state, &props, &state0, &aux0, &out0, 0, &status);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state0, &aux0, &out0, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
-  chem.GetAuxiliaryOutput(&engine_state, &props, &state1, &aux1, &out1, 1, &status);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state1, &aux1, &out1, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
 
   /* Cell 0 must remain acidic & dissolving; Cell 1 must remain alkaline & precipitating */
@@ -738,7 +817,7 @@ static void test_GasPhaseReadout(void) {
 
   chem.ProcessCondition(&engine_state, &cond, &props, &state, &aux_data, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
-  chem.GetAuxiliaryOutput(&engine_state, &props, &state, &aux_data, &aux_out, 0, &status);
+  chem.GetAuxiliaryOutput(&engine_state, &props, &state, &aux_data, &aux_out, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
 
   ALQUIMIA_ASSERT(state.gas_concentration.data[0] > 1.0e-3);
@@ -825,6 +904,7 @@ int main(int argc, char** argv) {
   printf("Testing Alquimia PhreeqcRM interface.\n");
   test_LifecycleAndMasterSpeciesMapping();
   test_ColdStartAndPorosityScaling();
+  test_MasterSpeciesFromIncludeFile();
   test_MultiCellIsolationAndNaturalIdZero();
   test_MassBalanceAndUnifiedMinerals();
   test_GasPhaseReadout();

@@ -954,11 +954,10 @@ subroutine GetAuxiliaryOutput( &
      state, &
      aux_data, &
      aux_output, &
-     natural_id, &     
      status)
 !  NOTE: Function signature is dictated by the alquimia API.
 
-  use, intrinsic :: iso_c_binding, only : c_ptr, c_double, c_int, c_f_pointer
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_double, c_f_pointer
 
   use c_f_interface_module, only : f_c_string_ptr
 
@@ -979,7 +978,6 @@ subroutine GetAuxiliaryOutput( &
   type (AlquimiaState), intent(in) :: state
   type (AlquimiaAuxiliaryData), intent(in) :: aux_data
   type (AlquimiaAuxiliaryOutputData), intent(inout) :: aux_output
-  integer (c_int), value, intent(in) :: natural_id  
   type (AlquimiaEngineStatus), intent(out) :: status
 
   ! local variables

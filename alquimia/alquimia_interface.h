@@ -104,7 +104,6 @@ extern "C" {
         AlquimiaState* state,
         AlquimiaAuxiliaryData* aux_data,
         AlquimiaAuxiliaryOutputData* aux_out,
-        int natural_id,        
         AlquimiaEngineStatus* status);
     
     void (*GetProblemMetaData)(

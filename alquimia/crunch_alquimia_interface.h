@@ -75,7 +75,6 @@ extern "C" {
       AlquimiaState* state,
       AlquimiaAuxiliaryData* aux_data,
       AlquimiaAuxiliaryOutputData* aux_out,
-      int natural_id,      
       AlquimiaEngineStatus* status);
   void crunch_alquimia_getproblemmetadata(
       void* cf_engine_state,

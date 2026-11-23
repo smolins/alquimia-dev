@@ -590,7 +590,6 @@ int BatchChemDriver_Run(BatchChemDriver* driver)
                                     &driver->chem_state,
                                     &driver->chem_aux_data,
                                     &driver->chem_aux_output,
-                                    natural_id,                                    
                                     &driver->chem_status);
     if (driver->chem_status.error != 0)
     {

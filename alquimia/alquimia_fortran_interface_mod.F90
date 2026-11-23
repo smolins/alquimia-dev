@@ -227,8 +227,8 @@ module alquimia_fortran_interface_mod
     ! Access to user selected geochemical data for output, i.e. pH, 
     !   mineral SI, reaction rates 
     interface
-      subroutine GetAuxiliaryOutput(pft_engine_state,props,state,aux_data,aux_out,natural_id,status) bind(C)
-        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+      subroutine GetAuxiliaryOutput(pft_engine_state,props,state,aux_data,aux_out,status) bind(C)
+        use, intrinsic :: iso_c_binding, only : c_ptr
         use AlquimiaContainers_module, only : AlquimiaProperties,&
                  AlquimiaState,AlquimiaAuxiliaryData,AlquimiaAuxiliaryOutputData, AlquimiaEngineStatus
         implicit none
@@ -237,7 +237,6 @@ module alquimia_fortran_interface_mod
         type(AlquimiaState) :: state
         type(AlquimiaAuxiliaryData) :: aux_data
         type(AlquimiaAuxiliaryOutputData) :: aux_out
-        integer(c_int),value :: natural_id
         type(AlquimiaEngineStatus) :: status
       end subroutine
     end interface
@@ -333,8 +332,8 @@ module alquimia_fortran_interface_mod
     call engine_ReactionStepOperatorSplit(pft_engine_state, delta_t, props, state, aux_data, natural_id, status)
   end subroutine
   
-  subroutine Alquimia_Fortran_GetAuxiliaryOutput(this,pft_engine_state,props,state,aux_data,aux_out,natural_id,status)
-    use, intrinsic :: iso_c_binding, only : c_ptr,c_f_procpointer,c_int
+  subroutine Alquimia_Fortran_GetAuxiliaryOutput(this,pft_engine_state,props,state,aux_data,aux_out,status)
+    use, intrinsic :: iso_c_binding, only : c_ptr,c_f_procpointer
     use AlquimiaContainers_module, only : AlquimiaProperties,&
              AlquimiaState,AlquimiaAuxiliaryData,AlquimiaAuxiliaryOutputData, AlquimiaEngineStatus
     implicit none
@@ -344,13 +343,12 @@ module alquimia_fortran_interface_mod
     type(AlquimiaState) :: state
     type(AlquimiaAuxiliaryData) :: aux_data
     type(AlquimiaAuxiliaryOutputData) :: aux_out
-    integer(c_int),value :: natural_id
     type(AlquimiaEngineStatus) :: status
     
     procedure(GetAuxiliaryOutput), pointer :: engine_GetAuxiliaryOutput
     
     call c_f_procpointer(this%c_interface%GetAuxiliaryOutput,engine_GetAuxiliaryOutput)
-    call engine_GetAuxiliaryOutput(pft_engine_state,props,state,aux_data,aux_out,natural_id,status)
+    call engine_GetAuxiliaryOutput(pft_engine_state,props,state,aux_data,aux_out,status)
   end subroutine
   
   subroutine Alquimia_Fortran_GetProblemMetaData(this,pft_engine_state, meta_data, status)
