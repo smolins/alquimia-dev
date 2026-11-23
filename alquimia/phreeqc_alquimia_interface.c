@@ -122,6 +122,19 @@ static bool EndsWithGasSuffix(const char* name) {
   return (strcmp(tail, "(g)") == 0 || strcmp(tail, "(G)") == 0);
 }
 
+/* Set status from a failed PhreeqcRM call, appending PHREEQC's error text. For
+ * RM_RunCells the cause is only in the error string of worker 0 (the sole worker). */
+static void SetRMError(AlquimiaEngineStatus* status, int rm_id, int code,
+                       const char* what) {
+  char rm_msg[1024];
+  rm_msg[0] = '\0';
+  RM_GetErrorString(rm_id, rm_msg, (int)sizeof(rm_msg));
+  const char* worker_msg = GetErrorString(RM_GetIPhreeqcId(rm_id, 0));
+  status->error = code;
+  snprintf(status->message, kAlquimiaMaxStringLength, "%s %s%s", what,
+           (worker_msg != NULL) ? worker_msg : "", rm_msg);
+}
+
 /* Read a PHREEQC input file, extract any top-level DATABASE directive (resolving
  * paths relative to input_filename's directory so the same file works in both
  * standalone PHREEQC and PhreeqcRM), load the database via RM_LoadDatabase,
@@ -188,6 +201,10 @@ static int LoadDatabaseAndRunInputFile(int rm_id,
              "phreeqc_alquimia_setup: Out of memory preparing input buffer.");
     return -1;
   }
+
+  /* PHREEQC writes each warning to stderr on every call, i.e. per cell and step.
+   * Turn warnings off by default; a PRINT -warnings n in the input turns them on. */
+  AppendFormat(&cleaned_input, "PRINT\n  -warnings 0\n");
 
   /* Scan line by line: extract DATABASE <path> (commenting it out for IPhreeqc) */
   const char* line = raw_buf;
@@ -284,18 +301,14 @@ static int LoadDatabaseAndRunInputFile(int rm_id,
   int db_status = RM_LoadDatabase(rm_id, resolved_db);
   if (db_status < 0) {
     FreeStringBuffer(&cleaned_input);
-    status->error = db_status;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_setup: RM_LoadDatabase failed for '%s'.", resolved_db);
+    SetRMError(status, rm_id, db_status, "phreeqc_alquimia_setup: RM_LoadDatabase failed:");
     return db_status;
   }
 
   int run_status = RM_RunString(rm_id, 1, 1, 1, cleaned_input.data);
   FreeStringBuffer(&cleaned_input);
   if (run_status < 0) {
-    status->error = run_status;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_setup: RM_RunString failed for '%s'.", input_filename);
+    SetRMError(status, rm_id, run_status, "phreeqc_alquimia_setup: RM_RunString failed:");
     return run_status;
   }
 
@@ -321,7 +334,11 @@ static int FindPrimarySpecies(PhreeqcRMEngineState* engine,
   }
 
   /* For species i, punch the element it is the primary species of, or "" */
-  bool ok = AppendFormat(&input, "SELECTED_OUTPUT 334\n  -reset false\nUSER_PUNCH 334\n  -start\n");
+  bool ok = AppendFormat(&input, "SELECTED_OUTPUT 334\n  -reset false\nUSER_PUNCH 334\n  -headings");
+  for (int i = 0; i < engine->total_species && ok; ++i) {
+    ok = AppendFormat(&input, " s_%d", i);
+  }
+  ok = ok && AppendFormat(&input, "\n  -start\n");
   int line_no = 10;
   for (int i = 0; i < engine->total_species && ok; ++i) {
     const char* sp = species_names[i];
@@ -532,6 +549,17 @@ static double SanitizeRMValue(double val, double fallback) {
     return fallback;
   }
   return val;
+}
+
+/* The last aux_doubles slot holds the cell's elapsed time since ProcessCondition
+ * (NULL if the host did not allocate aux_doubles). */
+static double* ElapsedTimeSlot(PhreeqcRMEngineState* engine,
+                               AlquimiaAuxiliaryData* aux_data) {
+  if (aux_data == NULL || aux_data->aux_doubles.data == NULL ||
+      aux_data->aux_doubles.size < engine->num_aux_doubles) {
+    return NULL;
+  }
+  return &aux_data->aux_doubles.data[engine->num_aux_doubles - 1];
 }
 
 /* Extract AlquimiaState and pack per-cell auxiliary outputs into aux_data->aux_doubles
@@ -997,7 +1025,8 @@ void phreeqc_alquimia_setup(const char* input_filename,
                             engine->num_aqueous_kinetics +   /* kinetic rate */
                             2 * engine->num_primary +        /* primary molal + gamma */
                             2 * engine->num_aqueous_complexes + /* secondary molal + gamma */
-                            engine->num_gases;               /* gas partial pressure */
+                            engine->num_gases +              /* gas partial pressure */
+                            1;                               /* elapsed time (last slot) */
 
   /* Pass cached sizes to Alquimia API */
   sizes->num_primary = engine->num_primary;
@@ -1013,7 +1042,7 @@ void phreeqc_alquimia_setup(const char* input_filename,
   sizes->num_aux_doubles = engine->num_aux_doubles;
 
   /* Setup functionality flags */
-  functionality->thread_safe = true;
+  functionality->thread_safe = false;  /* One RM cell is shared by all Alquimia cells */
   functionality->temperature_dependent = true;
   functionality->pressure_dependent = true;
   functionality->porosity_update = false;
@@ -1130,10 +1159,8 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
   RM_SetTimeStep(engine->rm_id, 0.0);
   rm_status = RM_RunCells(engine->rm_id);
   if (rm_status < 0) {
-    status->error = rm_status;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_processcondition: Initial RM_RunCells(dt=0) failed for condition '%s'.",
-             condition->name);
+    SetRMError(status, engine->rm_id, rm_status,
+               "phreeqc_alquimia_processcondition: Initial RM_RunCells failed:");
     return;
   }
 
@@ -1161,6 +1188,10 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
              "phreeqc_alquimia_processcondition: Failed to extract initial state.");
     return;
   }
+
+  /* Start this cell's clock (see ReactionStepOperatorSplit) */
+  double* elapsed = ElapsedTimeSlot(engine, aux_data);
+  if (elapsed != NULL) *elapsed = 0.0;
 
   status->error = kAlquimiaNoError;
 }
@@ -1207,8 +1238,13 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
     }
   }
 
-  /* 1. Push time step and thermodynamic / porous-media properties */
-  RM_SetTime(engine->rm_id, delta_t);
+  /* 1. Push time and thermodynamic / porous-media properties. Alquimia passes only
+   * delta_t, so each cell's elapsed time since ProcessCondition is kept in its
+   * aux_doubles. PhreeqcRM's time is the end of the step (the step runs from
+   * time - delta_t), which makes SIM_TIME / TOTAL_TIME in RATES cumulative. */
+  double* elapsed = ElapsedTimeSlot(engine, aux_data);
+  double end_time = ((elapsed != NULL) ? *elapsed : 0.0) + delta_t;
+  RM_SetTime(engine->rm_id, end_time);
   RM_SetTimeStep(engine->rm_id, delta_t);
   ApplyAlquimiaPropertiesToRM(engine->rm_id, props, state);
 
@@ -1225,9 +1261,8 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
   /* 3. Execute reaction step */
   rm_status = RM_RunCells(engine->rm_id);
   if (rm_status < 0) {
-    status->error = rm_status;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_reactionstepoperatorsplit: RM_RunCells failed.");
+    SetRMError(status, engine->rm_id, rm_status,
+               "phreeqc_alquimia_reactionstepoperatorsplit: RM_RunCells failed:");
     status->converged = false;
     return;
   }
@@ -1252,6 +1287,8 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
     status->converged = false;
     return;
   }
+
+  if (elapsed != NULL) *elapsed = end_time;
 
   status->error = kAlquimiaNoError;
   status->converged = true;

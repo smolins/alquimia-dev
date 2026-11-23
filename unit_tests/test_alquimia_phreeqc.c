@@ -1,9 +1,13 @@
 /* -*-  mode: c++; c-default-style: "google"; indent-tabs-mode: nil -*- */
 
+/* dup, dup2, fileno (stderr capture) under -std=c99 */
+#define _POSIX_C_SOURCE 200809L
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "alquimia/alquimia_constants.h"
 #include "alquimia/alquimia_containers.h"
@@ -284,6 +288,7 @@ static void test_LifecycleAndMasterSpeciesMapping(void) {
   ALQUIMIA_ASSERT(engine_state != NULL);
 
   /* Verify functionality flags and container sizes */
+  ALQUIMIA_ASSERT(func.thread_safe == false);
   ALQUIMIA_ASSERT(func.operator_splitting == true);
   ALQUIMIA_ASSERT(func.global_implicit == false);
   ALQUIMIA_ASSERT(func.temperature_dependent == true);
@@ -656,6 +661,113 @@ static void test_MultiCellIsolationAndNaturalIdZero(void) {
   FreeAlquimiaEngineStatus(&status);
 }
 
+/* 3b. Test that TOTAL_TIME in RATES is cumulative per cell across reaction steps.
+ * (Under PhreeqcRM, SIM_TIME is the time within the current step.) A source of
+ * tracer A at rate k * (TOTAL_TIME + 10) with dt = 10 adds between k*100 (rate at
+ * step start) and k*150 (exact integral) in step 1, and between k*300 and k*350 in
+ * step 3, so the ratio is 7/3..3. A clock reset every step gives ratio 1, and one
+ * engine-wide clock would make the second cell's first step differ from the first's. */
+static void test_TotalTimeIsCumulativePerCell(void) {
+  printf("  Running test_TotalTimeIsCumulativePerCell...\n");
+  const char* pqi =
+      "DATABASE ut_phreeqc_db.dat\n"
+      "RATES\n"
+      "  Source\n"
+      "  -start\n"
+      "  10 SAVE 1.0e-9 * (TOTAL_TIME + 10.0) * TIME\n"
+      "  -end\n"
+      "SOLUTION 1\n"
+      "  temp 25.0\n"
+      "  units mol/L\n"
+      "  pH 7.0\n"
+      "  Na 1.0e-3\n"
+      "  Cl 1.0e-3 charge\n"
+      "  A  1.0e-10\n"
+      "KINETICS 1\n"
+      "  Source\n"
+      "    -formula A 1.0\n"
+      "    -m0 1.0\n"
+      "    -m  1.0\n"
+      "END\n";
+  ALQUIMIA_ASSERT(WriteTextFile("ut_simtime.pqi", pqi));
+
+  AlquimiaInterface chem;
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+  CreateAlquimiaInterface("phreeqc", &chem, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  void* engine_state = NULL;
+  AlquimiaSizes sizes;
+  AlquimiaEngineFunctionality func;
+  chem.Setup("ut_simtime.pqi", true, &engine_state, &sizes, &func, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  AlquimiaProblemMetaData meta;
+  AllocateAlquimiaProblemMetaData(&sizes, &meta);
+  chem.GetProblemMetaData(&engine_state, &meta, &status);
+  int idx_a = FindMetadataIndex(&meta.primary_names, "A");
+  ALQUIMIA_ASSERT(idx_a >= 0);
+
+  AlquimiaProperties props;
+  AlquimiaState state0, state1;
+  AlquimiaAuxiliaryData aux0, aux1;
+  AlquimiaGeochemicalCondition cond;
+  AllocateAlquimiaProperties(&sizes, &props);
+  AllocateAlquimiaState(&sizes, &state0);
+  AllocateAlquimiaState(&sizes, &state1);
+  AllocateAlquimiaAuxiliaryData(&sizes, &aux0);
+  AllocateAlquimiaAuxiliaryData(&sizes, &aux1);
+  AllocateAlquimiaGeochemicalCondition(strlen("1"), 0, 0, &cond);
+  strcpy(cond.name, "1");
+
+  props.volume = 1.0;
+  props.saturation = 1.0;
+  state0.water_density = state1.water_density = 1000.0;
+  state0.porosity = state1.porosity = 1.0;
+  state0.temperature = state1.temperature = 25.0;
+  state0.aqueous_pressure = state1.aqueous_pressure = 101325.0;
+
+  chem.ProcessCondition(&engine_state, &cond, &props, &state0, &aux0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  /* Cell 0 steps 0-10 and 10-20; then cell 1 starts its own clock at 0. */
+  const double dt = 10.0;
+  double a_prev = state0.total_mobile.data[idx_a];
+  chem.ReactionStepOperatorSplit(&engine_state, dt, &props, &state0, &aux0, 0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  double added_step1 = state0.total_mobile.data[idx_a] - a_prev;
+  chem.ReactionStepOperatorSplit(&engine_state, dt, &props, &state0, &aux0, 0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  chem.ProcessCondition(&engine_state, &cond, &props, &state1, &aux1, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  a_prev = state1.total_mobile.data[idx_a];
+  chem.ReactionStepOperatorSplit(&engine_state, dt, &props, &state1, &aux1, 1, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  double added_cell1_step1 = state1.total_mobile.data[idx_a] - a_prev;
+
+  /* Cell 0, third step (20-30) */
+  a_prev = state0.total_mobile.data[idx_a];
+  chem.ReactionStepOperatorSplit(&engine_state, dt, &props, &state0, &aux0, 0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  double added_step3 = state0.total_mobile.data[idx_a] - a_prev;
+
+  ALQUIMIA_ASSERT(added_step1 > 0.0);
+  ALQUIMIA_ASSERT(added_step3 / added_step1 > 2.0);
+  ALQUIMIA_ASSERT(fabs(added_cell1_step1 / added_step1 - 1.0) < 1.0e-3);
+
+  chem.Shutdown(&engine_state, &status);
+  FreeAlquimiaGeochemicalCondition(&cond);
+  FreeAlquimiaAuxiliaryData(&aux1);
+  FreeAlquimiaAuxiliaryData(&aux0);
+  FreeAlquimiaState(&state1);
+  FreeAlquimiaState(&state0);
+  FreeAlquimiaProperties(&props);
+  FreeAlquimiaProblemMetaData(&meta);
+  FreeAlquimiaEngineStatus(&status);
+}
+
 /* 4. Test strict Ca + C mass balance across aqueous + sorbed + kinetic mineral */
 static void test_MassBalanceAndUnifiedMinerals(void) {
   printf("  Running test_MassBalanceAndUnifiedMinerals...\n");
@@ -897,6 +1009,133 @@ static void test_ErrorHandling(void) {
   FreeAlquimiaEngineStatus(&status);
 }
 
+/* Run Setup, ProcessCondition("1") and three 100 s steps on a .pqi with stderr
+ * redirected to a file. Returns the number of bytes written to stderr; the status
+ * of the last failing call (or the last step) is left in *status. */
+static long RunCapturingStderr(const char* pqi_name, const char* pqi,
+                               AlquimiaEngineStatus* status) {
+  ALQUIMIA_ASSERT(WriteTextFile(pqi_name, pqi));
+  fflush(stderr);
+  int saved_fd = dup(fileno(stderr));
+  FILE* capture = fopen("ut_stderr.txt", "wb");
+  ALQUIMIA_ASSERT(saved_fd >= 0 && capture != NULL);
+  dup2(fileno(capture), fileno(stderr));
+
+  AlquimiaInterface chem;
+  CreateAlquimiaInterface("phreeqc", &chem, status);
+  void* engine_state = NULL;
+  AlquimiaSizes sizes;
+  AlquimiaEngineFunctionality func;
+  chem.Setup(pqi_name, true, &engine_state, &sizes, &func, status);
+  if (status->error == kAlquimiaNoError) {
+    AlquimiaProperties props;
+    AlquimiaState state;
+    AlquimiaAuxiliaryData aux_data;
+    AlquimiaGeochemicalCondition cond;
+    AllocateAlquimiaProperties(&sizes, &props);
+    AllocateAlquimiaState(&sizes, &state);
+    AllocateAlquimiaAuxiliaryData(&sizes, &aux_data);
+    AllocateAlquimiaGeochemicalCondition(strlen("1"), 0, 0, &cond);
+    strcpy(cond.name, "1");
+    props.volume = 1.0;
+    props.saturation = 1.0;
+    state.water_density = 1000.0;
+    state.porosity = 1.0;
+    state.temperature = 25.0;
+    state.aqueous_pressure = 101325.0;
+
+    chem.ProcessCondition(&engine_state, &cond, &props, &state, &aux_data, status);
+    for (int step = 0; step < 3 && status->error == kAlquimiaNoError; ++step) {
+      chem.ReactionStepOperatorSplit(&engine_state, 100.0, &props, &state, &aux_data, 0, status);
+    }
+
+    FreeAlquimiaGeochemicalCondition(&cond);
+    FreeAlquimiaAuxiliaryData(&aux_data);
+    FreeAlquimiaState(&state);
+    FreeAlquimiaProperties(&props);
+    AlquimiaEngineStatus shutdown_status;
+    AllocateAlquimiaEngineStatus(&shutdown_status);
+    chem.Shutdown(&engine_state, &shutdown_status);
+    FreeAlquimiaEngineStatus(&shutdown_status);
+  }
+
+  fflush(stderr);
+  long nbytes = ftell(capture);
+  dup2(saved_fd, fileno(stderr));
+  close(saved_fd);
+  fclose(capture);
+  return nbytes;
+}
+
+/* 7. PHREEQC warnings are off by default (they would be written to stderr for every
+ * cell and step), PRINT -warnings in the input turns them on, and a failed step
+ * reports PHREEQC's error text in status->message. */
+static void test_WarningsAndErrorText(void) {
+  printf("  Running test_WarningsAndErrorText...\n");
+  /* Unknown element Zz warns in Setup; the fast sink drives A negative and warns
+   * during the first reaction step. */
+  const char* warn_pqi =
+      "DATABASE ut_phreeqc_db.dat\n"
+      "%s"
+      "RATES\n"
+      "  Sink\n"
+      "  -start\n"
+      "  10 SAVE -1.0 * TOT(\"A\") * TIME\n"
+      "  -end\n"
+      "SOLUTION 1\n"
+      "  units mol/L\n"
+      "  pH 7.0\n"
+      "  Na 1.0e-3\n"
+      "  Cl 1.0e-3 charge\n"
+      "  A  1.0e-6\n"
+      "  Zz 1.0e-3\n"
+      "KINETICS 1\n"
+      "  Sink\n"
+      "    -formula A 1.0\n"
+      "    -m0 1.0\n"
+      "END\n";
+  char pqi[2048];
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+
+  snprintf(pqi, sizeof(pqi), warn_pqi, "");
+  long nbytes = RunCapturingStderr("ut_warn_off.pqi", pqi, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  ALQUIMIA_ASSERT(nbytes == 0);
+
+  snprintf(pqi, sizeof(pqi), warn_pqi, "PRINT\n  -warnings 5\n");
+  nbytes = RunCapturingStderr("ut_warn_on.pqi", pqi, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  ALQUIMIA_ASSERT(nbytes > 0);
+
+  /* A BASIC runtime error once TOTAL_TIME > 150 s: setup and the first step pass */
+  const char* fail_pqi =
+      "DATABASE ut_phreeqc_db.dat\n"
+      "RATES\n"
+      "  Bad\n"
+      "  -start\n"
+      "  10 DIM q(2)\n"
+      "  20 IF TOTAL_TIME > 150 THEN q(10) = 1\n"
+      "  30 SAVE 0\n"
+      "  -end\n"
+      "SOLUTION 1\n"
+      "  units mol/L\n"
+      "  pH 7.0\n"
+      "  Na 1.0e-3\n"
+      "  Cl 1.0e-3 charge\n"
+      "KINETICS 1\n"
+      "  Bad\n"
+      "    -formula A 1.0\n"
+      "    -m0 1.0\n"
+      "END\n";
+  RunCapturingStderr("ut_fail.pqi", fail_pqi, &status);
+  ALQUIMIA_ASSERT(status.error != kAlquimiaNoError);
+  ALQUIMIA_ASSERT(strstr(status.message, "RM_RunCells failed") != NULL);
+  ALQUIMIA_ASSERT(strstr(status.message, "Bad subscript") != NULL);
+
+  FreeAlquimiaEngineStatus(&status);
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -906,9 +1145,11 @@ int main(int argc, char** argv) {
   test_ColdStartAndPorosityScaling();
   test_MasterSpeciesFromIncludeFile();
   test_MultiCellIsolationAndNaturalIdZero();
+  test_TotalTimeIsCumulativePerCell();
   test_MassBalanceAndUnifiedMinerals();
   test_GasPhaseReadout();
   test_ErrorHandling();
+  test_WarningsAndErrorText();
   printf("All PhreeqcRM interface tests passed.\n");
   return EXIT_SUCCESS;
 }
