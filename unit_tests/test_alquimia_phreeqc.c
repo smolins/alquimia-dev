@@ -1136,6 +1136,253 @@ static void test_WarningsAndErrorText(void) {
   FreeAlquimiaEngineStatus(&status);
 }
 
+/* Kinetic Calcite, an equilibrium phase, a non-mineral kinetic source, exchange, a
+ * non-electrostatic surface and a fixed-volume gas phase: every kind of amount a
+ * rebuild restores. */
+static const char* kRestartPqi =
+    "DATABASE ut_phreeqc_db.dat\n"
+    "RATES\n"
+    "  Calcite\n"
+    "  -start\n"
+    "  10 rate = 1.0e-7 * (1.0 - 10^SI(\"Calcite\"))\n"
+    "  20 SAVE rate * TIME\n"
+    "  -end\n"
+    "  Source\n"
+    "  -start\n"
+    "  10 SAVE 1.0e-8 * TIME\n"
+    "  -end\n"
+    "SOLUTION 1\n"
+    "  units mol/L\n"
+    "  pH 6.5\n"
+    "  Ca 1.0e-4\n"
+    "  C  2.0e-3\n"
+    "  Na 1.0e-3\n"
+    "  Cl 1.0e-3 charge\n"
+    "  A  1.0e-6\n"
+    "EQUILIBRIUM_PHASES 1\n"
+    "  Halite -3.0 0.0\n"
+    "GAS_PHASE 1\n"
+    "  -fixed_volume\n"
+    "  -volume 0.1\n"
+    "  CO2(g) 0.01\n"
+    "KINETICS 1\n"
+    "  Calcite\n"
+    "    -m0 1.0\n"
+    "    -m  1.0\n"
+    "  Source\n"
+    "    -formula A 1.0\n"
+    "    -m0 1.0\n"
+    "    -m  1.0\n"
+    "EXCHANGE 1\n"
+    "  X 0.005\n"
+    "  -equilibrate 1\n"
+    "SURFACE 1\n"
+    "  Hfo_wOH 0.001 600.0 1.0\n"
+    "  -no_edl\n"
+    "  -equilibrate 1\n"
+    "END\n";
+
+typedef struct {
+  AlquimiaInterface chem;
+  void* engine_state;
+  AlquimiaSizes sizes;
+  AlquimiaProperties props;
+  AlquimiaState state;
+  AlquimiaAuxiliaryData aux_data;
+} TestCell;
+
+/* Setup an engine on pqi_name and allocate one cell (no ProcessCondition) */
+static void OpenTestCell(const char* pqi_name, TestCell* cell, AlquimiaEngineStatus* status) {
+  AlquimiaEngineFunctionality func;
+  CreateAlquimiaInterface("phreeqc", &cell->chem, status);
+  ALQUIMIA_ASSERT(status->error == kAlquimiaNoError);
+  cell->engine_state = NULL;
+  cell->chem.Setup(pqi_name, true, &cell->engine_state, &cell->sizes, &func, status);
+  ALQUIMIA_ASSERT(status->error == kAlquimiaNoError);
+  AllocateAlquimiaProperties(&cell->sizes, &cell->props);
+  AllocateAlquimiaState(&cell->sizes, &cell->state);
+  AllocateAlquimiaAuxiliaryData(&cell->sizes, &cell->aux_data);
+  cell->props.volume = 1.0;
+  cell->props.saturation = 1.0;
+  cell->state.water_density = 1000.0;
+  cell->state.porosity = 0.4;
+  cell->state.temperature = 25.0;
+  cell->state.aqueous_pressure = 101325.0;
+}
+
+static void ProcessTestCondition(TestCell* cell, const char* name, AlquimiaEngineStatus* status) {
+  AlquimiaGeochemicalCondition cond;
+  AllocateAlquimiaGeochemicalCondition(strlen(name), 0, 0, &cond);
+  strcpy(cond.name, name);
+  cell->chem.ProcessCondition(&cell->engine_state, &cond, &cell->props, &cell->state,
+                              &cell->aux_data, status);
+  FreeAlquimiaGeochemicalCondition(&cond);
+}
+
+static void StepTestCell(TestCell* cell, double dt, AlquimiaEngineStatus* status) {
+  cell->chem.ReactionStepOperatorSplit(&cell->engine_state, dt, &cell->props, &cell->state,
+                                       &cell->aux_data, 0, status);
+}
+
+static void CloseTestCell(TestCell* cell) {
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+  cell->chem.Shutdown(&cell->engine_state, &status);
+  FreeAlquimiaEngineStatus(&status);
+  FreeAlquimiaAuxiliaryData(&cell->aux_data);
+  FreeAlquimiaState(&cell->state);
+  FreeAlquimiaProperties(&cell->props);
+}
+
+static double MaxRelDiff(const AlquimiaVectorDouble* a, const AlquimiaVectorDouble* b) {
+  double mx = 0.0;
+  for (int i = 0; i < a->size; ++i) {
+    double scale = fmax(fabs(a->data[i]), fabs(b->data[i]));
+    if (scale > 1.0e-20) mx = fmax(mx, fabs(a->data[i] - b->data[i]) / scale);
+  }
+  return mx;
+}
+
+/* 8. Restart: a new engine has none of PhreeqcRM's saved cell states. Stepping a cell
+ * from checkpointed state + aux_data must continue the run (cell rebuilt from host
+ * data), not fall back to the initial condition. The restarted engine also re-runs
+ * ProcessCondition on a scratch cell first, as a host re-initializing would. */
+static void test_RestartFromHostData(void) {
+  printf("  Running test_RestartFromHostData...\n");
+  ALQUIMIA_ASSERT(WriteTextFile("ut_restart.pqi", kRestartPqi));
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+
+  /* Uninterrupted run: 3 steps, checkpoint, 2 more steps */
+  TestCell a;
+  OpenTestCell("ut_restart.pqi", &a, &status);
+  ProcessTestCondition(&a, "1", &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  for (int step = 0; step < 3; ++step) {
+    StepTestCell(&a, 3600.0, &status);
+    ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  }
+  AlquimiaState ckpt_state;
+  AlquimiaAuxiliaryData ckpt_aux;
+  AllocateAlquimiaState(&a.sizes, &ckpt_state);
+  AllocateAlquimiaAuxiliaryData(&a.sizes, &ckpt_aux);
+  CopyAlquimiaState(&a.state, &ckpt_state);
+  CopyAlquimiaAuxiliaryData(&a.aux_data, &ckpt_aux);
+  for (int step = 0; step < 2; ++step) {
+    StepTestCell(&a, 3600.0, &status);
+    ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  }
+
+  /* Restarted run: new engine, condition processed again, then the checkpoint */
+  TestCell b;
+  OpenTestCell("ut_restart.pqi", &b, &status);
+  ProcessTestCondition(&b, "1", &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  CopyAlquimiaState(&ckpt_state, &b.state);
+  CopyAlquimiaAuxiliaryData(&ckpt_aux, &b.aux_data);
+  for (int step = 0; step < 2; ++step) {
+    StepTestCell(&b, 3600.0, &status);
+    ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  }
+
+  AlquimiaAuxiliaryOutputData out_a, out_b;
+  AllocateAlquimiaAuxiliaryOutputData(&a.sizes, &out_a);
+  AllocateAlquimiaAuxiliaryOutputData(&b.sizes, &out_b);
+  a.chem.GetAuxiliaryOutput(&a.engine_state, &a.props, &a.state, &a.aux_data, &out_a, &status);
+  b.chem.GetAuxiliaryOutput(&b.engine_state, &b.props, &b.state, &b.aux_data, &out_b, &status);
+
+  double d_mobile = MaxRelDiff(&a.state.total_mobile, &b.state.total_mobile);
+  double d_immobile = MaxRelDiff(&a.state.total_immobile, &b.state.total_immobile);
+  double d_vf = MaxRelDiff(&a.state.mineral_volume_fraction, &b.state.mineral_volume_fraction);
+  double d_gas = MaxRelDiff(&a.state.gas_concentration, &b.state.gas_concentration);
+  double d_si = MaxRelDiff(&out_a.mineral_saturation_index, &out_b.mineral_saturation_index);
+  double d_ph = fabs(out_a.pH - out_b.pH) / out_a.pH;
+  ALQUIMIA_ASSERT(a.state.gas_concentration.size == 1 && a.state.gas_concentration.data[0] > 0.0);
+  printf("    restart vs uninterrupted: mobile %.1e immobile %.1e vf %.1e gas %.1e si %.1e pH %.1e\n",
+         d_mobile, d_immobile, d_vf, d_gas, d_si, d_ph);
+  const double tol = 1.0e-6;
+  ALQUIMIA_ASSERT(d_mobile < tol && d_immobile < tol && d_vf < tol && d_gas < tol &&
+                  d_si < tol && d_ph < tol);
+  /* and the run really moved away from the initial condition */
+  ALQUIMIA_ASSERT(fabs(ckpt_aux.aux_doubles.data[ckpt_aux.aux_doubles.size - 1] - 3 * 3600.0) <
+                  1.0e-9);
+
+  FreeAlquimiaAuxiliaryOutputData(&out_b);
+  FreeAlquimiaAuxiliaryOutputData(&out_a);
+  FreeAlquimiaAuxiliaryData(&ckpt_aux);
+  FreeAlquimiaState(&ckpt_state);
+  CloseTestCell(&b);
+  CloseTestCell(&a);
+  FreeAlquimiaEngineStatus(&status);
+}
+
+/* 9. A mineral volume fraction changed by the host between steps is used */
+static void test_HostMineralVolumeFractionIsUsed(void) {
+  printf("  Running test_HostMineralVolumeFractionIsUsed...\n");
+  ALQUIMIA_ASSERT(WriteTextFile("ut_restart.pqi", kRestartPqi));
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+  TestCell a;
+  OpenTestCell("ut_restart.pqi", &a, &status);
+  ProcessTestCondition(&a, "1", &status);
+  StepTestCell(&a, 3600.0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  /* Calcite is the only mineral present */
+  int m = 0;
+  for (int i = 1; i < a.state.mineral_volume_fraction.size; ++i) {
+    if (a.state.mineral_volume_fraction.data[i] > a.state.mineral_volume_fraction.data[m]) m = i;
+  }
+  double vf_before = a.state.mineral_volume_fraction.data[m];
+  ALQUIMIA_ASSERT(vf_before > 0.0);
+  a.state.mineral_volume_fraction.data[m] = 0.5 * vf_before;
+  StepTestCell(&a, 1.0, &status);  /* 1 s: the reaction itself changes VF negligibly */
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  double vf_after = a.state.mineral_volume_fraction.data[m];
+  ALQUIMIA_ASSERT(fabs(vf_after / (0.5 * vf_before) - 1.0) < 1.0e-6);
+
+  CloseTestCell(&a);
+  FreeAlquimiaEngineStatus(&status);
+}
+
+/* 10. A cell that cannot be rebuilt (solid solutions) reports an error on restart */
+static void test_RestartUnsupportedIsAnError(void) {
+  printf("  Running test_RestartUnsupportedIsAnError...\n");
+  const char* pqi =
+      "DATABASE ut_phreeqc_db.dat\n"
+      "SOLUTION 1\n"
+      "  units mol/L\n"
+      "  pH 7.0\n"
+      "  Ca 1.0e-4\n"
+      "  C  1.0e-3\n"
+      "  Na 1.0e-3\n"
+      "  Cl 1.0e-3 charge\n"
+      "SOLID_SOLUTIONS 1\n"
+      "  CalHal\n"
+      "    -comp Calcite 1.0e-3\n"
+      "    -comp Halite  1.0e-6\n"
+      "END\n";
+  ALQUIMIA_ASSERT(WriteTextFile("ut_restart_ss.pqi", pqi));
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+  TestCell a, b;
+  OpenTestCell("ut_restart_ss.pqi", &a, &status);
+  ProcessTestCondition(&a, "1", &status);
+  StepTestCell(&a, 60.0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  OpenTestCell("ut_restart_ss.pqi", &b, &status);
+  CopyAlquimiaState(&a.state, &b.state);
+  CopyAlquimiaAuxiliaryData(&a.aux_data, &b.aux_data);
+  StepTestCell(&b, 60.0, &status);
+  ALQUIMIA_ASSERT(status.error != kAlquimiaNoError);
+  ALQUIMIA_ASSERT(strstr(status.message, "solid solutions") != NULL);
+
+  CloseTestCell(&b);
+  CloseTestCell(&a);
+  FreeAlquimiaEngineStatus(&status);
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1150,6 +1397,9 @@ int main(int argc, char** argv) {
   test_GasPhaseReadout();
   test_ErrorHandling();
   test_WarningsAndErrorText();
+  test_RestartFromHostData();
+  test_HostMineralVolumeFractionIsUsed();
+  test_RestartUnsupportedIsAnError();
   printf("All PhreeqcRM interface tests passed.\n");
   return EXIT_SUCCESS;
 }

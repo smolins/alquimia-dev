@@ -45,6 +45,23 @@ typedef struct {
   char** surface_site_names;     /* [num_surface_sites] (unique surface site types) */
   char** ion_exchange_names;     /* [num_ion_exchange_sites] (unique exchange sites) */
   char** gas_names;              /* [num_gases] */
+
+  /* Rebuilding a cell from host data (restart) */
+  double* mineral_vm0;           /* [num_minerals] molar volume [cm^3/mol], 0 if undefined */
+  int num_sorbed_species;        /* exchange + surface species */
+  char** sorbed_species_names;   /* [num_sorbed_species] */
+  int* sorbed_species_comp;      /* [num_sorbed_species] -> component index */
+  double* sorbed_coefs;          /* [num_sorbed_species][num_primary + num_sorbed_comps]
+                                    stoichiometry: components, then site elements */
+  double* sorbed_species_z;      /* [num_sorbed_species] charge */
+  int num_sorbed_comps;          /* exchange + surface components */
+  char** sorbed_comp_sites;      /* [num_sorbed_comps] site element, e.g. "X", "Hfo_w" */
+  char** sorbed_comp_charges;    /* [num_sorbed_comps] surface charge name, NULL for exchange */
+  char** defined_comps;          /* "n KEYWORD name" and "n KEYWORD SITE site formula" */
+  int num_defined_comps;
+  int restart_col_base;          /* first SELECTED_OUTPUT 333 column of the restart block */
+  int restart_aux_offset;        /* first aux_doubles slot of the restart block */
+  char restart_unsupported[256]; /* non-empty: why a cell cannot be rebuilt */
 } PhreeqcRMEngineState;
 
 void phreeqc_alquimia_setup(const char* input_filename,

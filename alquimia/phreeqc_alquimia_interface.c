@@ -103,6 +103,14 @@ static void FreePhreeqcEngineState(PhreeqcRMEngineState* engine) {
   FreeStringArray(&engine->surface_site_names, engine->num_surface_sites);
   FreeStringArray(&engine->ion_exchange_names, engine->num_ion_exchange_sites);
   FreeStringArray(&engine->gas_names, engine->num_gases);
+  free(engine->mineral_vm0);
+  free(engine->sorbed_coefs);
+  free(engine->sorbed_species_z);
+  free(engine->sorbed_species_comp);
+  FreeStringArray(&engine->sorbed_species_names, engine->num_sorbed_species);
+  FreeStringArray(&engine->sorbed_comp_sites, engine->num_sorbed_comps);
+  FreeStringArray(&engine->sorbed_comp_charges, engine->num_sorbed_comps);
+  FreeStringArray(&engine->defined_comps, engine->num_defined_comps);
   free(engine);
 }
 
@@ -407,6 +415,319 @@ static int FindPrimarySpecies(PhreeqcRMEngineState* engine,
   return 0;
 }
 
+static void SetRestartUnsupported(PhreeqcRMEngineState* engine, const char* why) {
+  if (engine->restart_unsupported[0] == '\0') {
+    snprintf(engine->restart_unsupported, sizeof(engine->restart_unsupported), "%s", why);
+  }
+}
+
+/* Read the reactant definitions held by InitialPhreeqc from a DUMP. Records in
+ * engine->defined_comps which components each definition number has ("n KEYWORD name"),
+ * so a rebuild only modifies components the cell's condition defines, and, per definition,
+ * the formula of each exchange / surface component ("n KEYWORD SITE site formula"), which
+ * is what the _MODIFY keywords match on. A component belongs to the site element found in
+ * its -totals (-component Hfo_wOH has Hfo_w); the same site may be written with different
+ * formulas in different definitions (Hfo_w, Hfo_wOH). */
+static void ReadInitialDefinitions(PhreeqcRMEngineState* engine) {
+  int ip_id = RM_GetIPhreeqcId(engine->rm_id, RM_GetThreadCount(engine->rm_id));
+  if (ip_id < 0) {
+    SetRestartUnsupported(engine, "InitialPhreeqc instance not available");
+    return;
+  }
+  SetDumpStringOn(ip_id, 1);
+  int rc = RunString(ip_id,
+                     "DUMP\n  -equilibrium_phases\n  -exchange\n  -surface\n"
+                     "  -kinetics\n  -gas_phase\nEND\n");
+  const char* dump = (rc == 0) ? GetDumpString(ip_id) : NULL;
+  char* text = AlquimiaStringDup(dump != NULL ? dump : "");
+  SetDumpStringOn(ip_id, 0);
+  if (rc != 0 || text == NULL) {
+    SetRestartUnsupported(engine, "DUMP of the reactant definitions failed");
+    free(text);
+    return;
+  }
+
+  int capacity = 0;
+  char keyword[64] = "";
+  int number = 0;
+  char formula[256] = "";
+  int comp_indent = -1;
+  bool in_totals = false;
+  for (char* line = strtok(text, "\n"); line != NULL; line = strtok(NULL, "\n")) {
+    int indent = 0;
+    while (line[indent] == ' ' || line[indent] == '\t') ++indent;
+    const char* p = line + indent;
+    const char* raw = strstr(p, "_RAW");
+    if (raw != NULL && *p != '-' && *p != '#') {
+      size_t len = (size_t)(raw - p);
+      if (len >= sizeof(keyword)) len = sizeof(keyword) - 1;
+      memcpy(keyword, p, len);
+      keyword[len] = '\0';
+      number = atoi(raw + 4);
+      formula[0] = '\0';
+      comp_indent = -1;
+      in_totals = false;
+      continue;
+    }
+    if (strncmp(p, "-dl_type", 8) == 0 && atoi(p + 8) != 0) {
+      SetRestartUnsupported(engine, "surfaces with an explicit diffuse layer");
+    }
+    if (strncmp(p, "-component", 10) == 0) {
+      formula[0] = '\0';
+      sscanf(p + 10, "%255s", formula);
+      comp_indent = indent;
+      in_totals = false;
+      if (engine->num_defined_comps == capacity) {
+        capacity = (capacity == 0) ? 16 : 2 * capacity;
+        char** grown = (char**)realloc(engine->defined_comps, (size_t)capacity * sizeof(char*));
+        if (grown == NULL) break;
+        engine->defined_comps = grown;
+      }
+      char entry[400];
+      snprintf(entry, sizeof(entry), "%d %s %s", number, keyword, formula);
+      engine->defined_comps[engine->num_defined_comps++] = AlquimiaStringDup(entry);
+      continue;
+    }
+    bool sorbed = (strcmp(keyword, "EXCHANGE") == 0 || strcmp(keyword, "SURFACE") == 0);
+    if (sorbed && formula[0] != '\0' && indent > comp_indent && strncmp(p, "-totals", 7) == 0) {
+      in_totals = true;
+      continue;
+    }
+    if (in_totals && (indent <= comp_indent || *p == '-' || *p == '#')) {
+      in_totals = false;
+    }
+    if (!in_totals) continue;
+    char elt[256] = "";
+    sscanf(p, "%255s", elt);
+    for (int c = 0; c < engine->num_sorbed_comps; ++c) {
+      if (strcmp(engine->sorbed_comp_sites[c], elt) != 0) continue;
+      if (engine->num_defined_comps == capacity) {
+        capacity = (capacity == 0) ? 16 : 2 * capacity;
+        char** grown = (char**)realloc(engine->defined_comps, (size_t)capacity * sizeof(char*));
+        if (grown == NULL) break;
+        engine->defined_comps = grown;
+      }
+      char entry[600];
+      snprintf(entry, sizeof(entry), "%d %s SITE %s %s", number, keyword, elt, formula);
+      engine->defined_comps[engine->num_defined_comps++] = AlquimiaStringDup(entry);
+    }
+  }
+  free(text);
+}
+
+/* Formula of the component holding `site` in definition `number` of `keyword`
+ * (EXCHANGE or SURFACE), or NULL if that definition has no such component */
+static const char* SiteFormula(const PhreeqcRMEngineState* engine, int number,
+                               const char* keyword, const char* site) {
+  char prefix[400];
+  int len = snprintf(prefix, sizeof(prefix), "%d %s SITE %s ", number, keyword, site);
+  for (int i = 0; i < engine->num_defined_comps; ++i) {
+    if (strncmp(engine->defined_comps[i], prefix, (size_t)len) == 0) {
+      return engine->defined_comps[i] + len;
+    }
+  }
+  return NULL;
+}
+
+/* True if definition `number` of `keyword` (e.g. KINETICS) has component `name` */
+static bool IsDefined(const PhreeqcRMEngineState* engine, int number, const char* keyword,
+                      const char* name) {
+  char entry[400];
+  snprintf(entry, sizeof(entry), "%d %s %s", number, keyword, name);
+  return StringArrayContains(engine->defined_comps, engine->num_defined_comps, entry);
+}
+
+/* Columns of the sorbed species formula table: components, then site elements */
+static int SorbedColumns(const PhreeqcRMEngineState* engine) {
+  return engine->num_primary + engine->num_sorbed_comps;
+}
+
+static const char* SorbedColumnName(const PhreeqcRMEngineState* engine, int e) {
+  return (e < engine->num_primary) ? engine->primary_names[e]
+                                   : engine->sorbed_comp_sites[e - engine->num_primary];
+}
+
+/* Collect what RebuildCell needs: the molar volume of each mineral and, for every
+ * exchange and surface species, its formula, charge and component. Problems that only
+ * affect rebuilding are recorded in engine->restart_unsupported, not reported as errors. */
+static int DiscoverRestartInfo(PhreeqcRMEngineState* engine, AlquimiaEngineStatus* status) {
+  char name_buf[256];
+  int n_ex = RM_GetExchangeSpeciesCount(engine->rm_id);
+  int n_su = RM_GetSurfaceSpeciesCount(engine->rm_id);
+  if (n_ex < 0) n_ex = 0;
+  if (n_su < 0) n_su = 0;
+  int n = n_ex + n_su;
+
+  if (RM_GetSolidSolutionComponentsCount(engine->rm_id) > 0) {
+    SetRestartUnsupported(engine, "solid solutions");
+  }
+
+  if (engine->num_minerals > 0) {
+    engine->mineral_vm0 = (double*)calloc((size_t)engine->num_minerals, sizeof(double));
+  }
+  engine->num_sorbed_species = n;
+  char** charges = NULL;
+  char** sites = NULL;
+  if (n > 0) {
+    engine->sorbed_species_names = (char**)calloc((size_t)n, sizeof(char*));
+    engine->sorbed_species_comp = (int*)calloc((size_t)n, sizeof(int));
+    engine->sorbed_species_z = (double*)calloc((size_t)n, sizeof(double));
+    engine->sorbed_comp_sites = (char**)calloc((size_t)n, sizeof(char*));
+    engine->sorbed_comp_charges = (char**)calloc((size_t)n, sizeof(char*));
+    sites = (char**)calloc((size_t)n, sizeof(char*));
+    charges = (char**)calloc((size_t)n, sizeof(char*));
+  }
+  if ((engine->num_minerals > 0 && engine->mineral_vm0 == NULL) ||
+      (n > 0 && (engine->sorbed_species_names == NULL || engine->sorbed_species_comp == NULL ||
+                 engine->sorbed_species_z == NULL ||
+                 engine->sorbed_comp_sites == NULL ||
+                 engine->sorbed_comp_charges == NULL || sites == NULL || charges == NULL))) {
+    FreeStringArray(&sites, n);
+    FreeStringArray(&charges, n);
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_setup: Out of memory collecting restart information.");
+    return -1;
+  }
+
+  /* Species names, their site element, and (surfaces) the charge name */
+  for (int i = 0; i < n; ++i) {
+    bool is_ex = (i < n_ex);
+    int j = is_ex ? i : i - n_ex;
+    name_buf[0] = '\0';
+    if (is_ex) RM_GetExchangeSpeciesName(engine->rm_id, j, name_buf, (int)sizeof(name_buf));
+    else RM_GetSurfaceSpeciesName(engine->rm_id, j, name_buf, (int)sizeof(name_buf));
+    engine->sorbed_species_names[i] = AlquimiaStringDup(name_buf);
+    name_buf[0] = '\0';
+    if (is_ex) RM_GetExchangeName(engine->rm_id, j, name_buf, (int)sizeof(name_buf));
+    else RM_GetSurfaceType(engine->rm_id, j, name_buf, (int)sizeof(name_buf));
+    sites[i] = AlquimiaStringDup(name_buf);
+    if (!is_ex) {
+      name_buf[0] = '\0';
+      RM_GetSurfaceName(engine->rm_id, j, name_buf, (int)sizeof(name_buf));
+      charges[i] = AlquimiaStringDup(name_buf);
+    }
+  }
+
+  /* Components: one per site element */
+  for (int i = 0; i < n; ++i) {
+    int c = 0;
+    while (c < engine->num_sorbed_comps && strcmp(engine->sorbed_comp_sites[c], sites[i]) != 0) {
+      ++c;
+    }
+    if (c == engine->num_sorbed_comps) {
+      engine->sorbed_comp_sites[c] = AlquimiaStringDup(sites[i]);
+      engine->sorbed_comp_charges[c] = (charges[i] != NULL) ? AlquimiaStringDup(charges[i]) : NULL;
+      engine->num_sorbed_comps++;
+    }
+    engine->sorbed_species_comp[i] = c;
+  }
+  FreeStringArray(&sites, n);
+  FreeStringArray(&charges, n);
+
+  /* Formula table: one row per sorbed species, columns are the components (Ca, H, O, ...)
+   * followed by the site elements (X, Hfo_w, ...) */
+  int ncols = SorbedColumns(engine);
+  if (n > 0) {
+    engine->sorbed_coefs = (double*)calloc((size_t)n * (size_t)ncols, sizeof(double));
+    if (engine->sorbed_coefs == NULL) {
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "phreeqc_alquimia_setup: Out of memory storing sorbed species formulas.");
+      return -1;
+    }
+  }
+
+  /* Molar volumes and species formulas from the Utility instance */
+  if (engine->num_minerals > 0 || n > 0) {
+    int util_id = RM_GetIPhreeqcId(engine->rm_id, RM_GetThreadCount(engine->rm_id) + 1);
+    PhreeqcStringBuffer input;
+    if (util_id < 0 || !InitStringBuffer(&input, 4096)) {
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "phreeqc_alquimia_setup: Unable to access the PhreeqcRM Utility instance.");
+      return -1;
+    }
+    bool ok = AppendFormat(&input, "SELECTED_OUTPUT 335\n  -reset false\nUSER_PUNCH 335\n  -headings");
+    for (int i = 0; i < engine->num_minerals + n && ok; ++i) {
+      ok = AppendFormat(&input, " c_%d", i);
+    }
+    ok = ok && AppendFormat(&input, "\n  -start\n");
+    int line_no = 10;
+    for (int m = 0; m < engine->num_minerals && ok; ++m) {
+      ok = AppendFormat(&input, "%d PUNCH PHASE_VM(\"%s\")\n", line_no, engine->mineral_names[m]);
+      line_no += 10;
+    }
+    for (int i = 0; i < n && ok; ++i) {
+      ok = AppendFormat(&input,
+                        "%d t$ = SPECIES_FORMULA$(\"%s\", cnt, elt$, coef)\n"
+                        "%d f$ = \"\"\n"
+                        "%d FOR j = 1 TO cnt\n"
+                        "%d f$ = f$ + elt$(j) + \" \" + STR$(coef(j)) + \" \"\n"
+                        "%d NEXT j\n"
+                        "%d PUNCH f$\n",
+                        line_no, engine->sorbed_species_names[i], line_no + 1, line_no + 2,
+                        line_no + 3, line_no + 4, line_no + 5);
+      line_no += 10;
+    }
+    ok = ok && AppendFormat(&input, "  -end\nSOLUTION 1\nEND\n");
+    if (!ok || RunString(util_id, input.data) != 0) {
+      FreeStringBuffer(&input);
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "phreeqc_alquimia_setup: Molar volume / sorbed species query failed: %s",
+               ok ? GetErrorString(util_id) : "out of memory");
+      return -1;
+    }
+    FreeStringBuffer(&input);
+    SetCurrentSelectedOutputUserNumber(util_id, 335);
+
+    for (int m = 0; m < engine->num_minerals; ++m) {
+      int vtype = TT_EMPTY;
+      double dval = 0.0;
+      char sval[64] = "";
+      GetSelectedOutputValue2(util_id, 1, m, &vtype, &dval, sval, sizeof(sval));
+      engine->mineral_vm0[m] = (vtype == TT_DOUBLE && dval > 0.0) ? dval : 0.0;
+    }
+    for (int i = 0; i < n; ++i) {
+      int vtype = TT_EMPTY;
+      double dval = 0.0;
+      char sval[1024] = "";
+      GetSelectedOutputValue2(util_id, 1, engine->num_minerals + i, &vtype, &dval, sval,
+                              sizeof(sval));
+      /* "elt coef elt coef ..." -> row i of the formula table (charge kept apart) */
+      double* row = &engine->sorbed_coefs[i * ncols];
+      int nonzero = 0;
+      for (char* elt = strtok(sval, " "); elt != NULL; elt = strtok(NULL, " ")) {
+        char* coef = strtok(NULL, " ");
+        if (coef == NULL) break;
+        if (strcmp(elt, "charge") == 0) {
+          engine->sorbed_species_z[i] = atof(coef);
+          continue;
+        }
+        int e = 0;
+        while (e < ncols && strcmp(SorbedColumnName(engine, e), elt) != 0) ++e;
+        if (e == ncols) {
+          SetRestartUnsupported(engine, "a sorbed species with an element that is not a component");
+          break;
+        }
+        row[e] = atof(coef);
+        ++nonzero;
+      }
+      /* The exchange master species (e.g. X-, only the site element) does not hold any
+       * amount in PHREEQC (SYS("ex") skips it too); leave it out of the totals. */
+      int site_col = engine->num_primary + engine->sorbed_species_comp[i];
+      if (i < n_ex && nonzero == 1 && row[site_col] != 0.0) {
+        row[site_col] = 0.0;
+        engine->sorbed_species_z[i] = 0.0;
+      }
+    }
+  }
+
+  ReadInitialDefinitions(engine);
+  return 0;
+}
+
 /* Build SELECTED_OUTPUT 333 and USER_PUNCH 333 on workers for deterministic readout */
 static bool ConfigureSelectedOutput(PhreeqcRMEngineState* engine) {
   PhreeqcStringBuffer headings;
@@ -494,6 +815,23 @@ static bool ConfigureSelectedOutput(PhreeqcRMEngineState* engine) {
       }
       col_count += 1;
     }
+  }
+
+  /* 7. Restart block: moles of non-mineral kinetic reactants and of sorbed species */
+  engine->restart_col_base = col_count;
+  for (int k = 0; k < engine->num_aqueous_kinetics; ++k) {
+    ok = ok && AppendFormat(&headings, " kin_%d_mol", k);
+    ok = ok && AppendFormat(&code, "%d PUNCH KIN(\"%s\")\n",
+                            line_no, engine->aqueous_kinetic_names[k]);
+    line_no += 10;
+    col_count += 1;
+  }
+  for (int i = 0; i < engine->num_sorbed_species; ++i) {
+    ok = ok && AppendFormat(&headings, " sorbsp_%d_mol", i);
+    ok = ok && AppendFormat(&code, "%d PUNCH MOL(\"%s\") * TOT(\"water\")\n",
+                            line_no, engine->sorbed_species_names[i]);
+    line_no += 10;
+    col_count += 1;
   }
 
   PhreeqcStringBuffer block;
@@ -639,11 +977,12 @@ static int ExtractStateAndPackAuxData(PhreeqcRMEngineState* engine,
 
     /* 3. Gas concentrations [mol/L gas] and partial pressures [bar] */
     double* gas_pressures_bar = NULL;
+    double* gas_moles = NULL;
+    double gas_vol_l = 0.0;
     if (engine->num_gases > 0) {
-      double* gas_moles = (double*)calloc((size_t)engine->num_gases, sizeof(double));
+      gas_moles = (double*)calloc((size_t)engine->num_gases, sizeof(double));
       double* gas_press_atm = (double*)calloc((size_t)engine->num_gases, sizeof(double));
       gas_pressures_bar = (double*)calloc((size_t)engine->num_gases, sizeof(double));
-      double gas_vol_l = 0.0;
       if (gas_moles != NULL && gas_press_atm != NULL && gas_pressures_bar != NULL) {
         RM_GetGasCompMoles(engine->rm_id, gas_moles);
         RM_GetGasPhaseVolume(engine->rm_id, &gas_vol_l);
@@ -660,7 +999,6 @@ static int ExtractStateAndPackAuxData(PhreeqcRMEngineState* engine,
           gas_pressures_bar[g] = (gp >= 0.0) ? (gp * kBarPerAtm) : 0.0;
         }
       }
-      free(gas_moles);
       free(gas_press_atm);
     }
 
@@ -753,12 +1091,200 @@ static int ExtractStateAndPackAuxData(PhreeqcRMEngineState* engine,
       for (int g = 0; g < engine->num_gases; ++g) {
         out[idx++] = (gas_pressures_bar != NULL) ? gas_pressures_bar[g] : 0.0;
       }
+
+      /* Restart block (raw moles in the 1 L cell): minerals, non-mineral kinetic
+       * reactants, sorbed species, gas components, then gas phase volume [L] */
+      idx = engine->restart_aux_offset;
+      for (int m = 0; m < engine->num_minerals; ++m) {
+        out[idx++] = SanitizeRMValue(sel_out[mineral_col_base + 4 * m + 0], 0.0);
+      }
+      int rcol = engine->restart_col_base;
+      for (int k = 0; k < engine->num_aqueous_kinetics + engine->num_sorbed_species; ++k) {
+        out[idx++] = SanitizeRMValue(sel_out[rcol++], 0.0);
+      }
+      for (int g = 0; g < engine->num_gases; ++g) {
+        out[idx++] = (gas_moles != NULL) ? SanitizeRMValue(gas_moles[g], -1.0) : -1.0;
+      }
+      if (engine->num_gases > 0) out[idx++] = gas_vol_l;
     }
 
+    free(gas_moles);
     free(gas_pressures_bar);
   }
 
   free(sel_out);
+  return 0;
+}
+
+/* The restart block of aux_doubles (NULL if aux_doubles is missing or undersized) */
+static double* RestartBlock(PhreeqcRMEngineState* engine, AlquimiaAuxiliaryData* aux_data) {
+  if (aux_data == NULL || aux_data->aux_doubles.data == NULL ||
+      aux_data->aux_doubles.size < engine->num_aux_doubles) {
+    return NULL;
+  }
+  return &aux_data->aux_doubles.data[engine->restart_aux_offset];
+}
+
+/* Append KINETICS_MODIFY / EQUILIBRIUM_PHASES_MODIFY input for the minerals of condition
+ * `cond` (-1: any). Moles come from the host's volume fraction when the phase has a
+ * molar volume, otherwise from the restart block. With only_changed, a mineral is written
+ * only if the host's volume fraction differs from the one the engine last wrote. */
+static bool AppendMineralModify(PhreeqcRMEngineState* engine, AlquimiaState* state,
+                                const double* rb, int cond, bool only_changed,
+                                PhreeqcStringBuffer* buf) {
+  bool ok = true;
+  for (int pass = 0; pass < 2; ++pass) {
+    bool kinetic = (pass == 0);
+    const char* keyword = kinetic ? "KINETICS" : "EQUILIBRIUM_PHASES";
+    bool header = false;
+    for (int m = 0; m < engine->num_minerals && ok; ++m) {
+      if (engine->mineral_is_kinetic[m] != kinetic) continue;
+      if (cond >= 0 && !IsDefined(engine, cond, keyword, engine->mineral_names[m])) continue;
+      double vm0 = engine->mineral_vm0[m];
+      bool have_vf = (vm0 > 0.0 && state != NULL && state->mineral_volume_fraction.data != NULL &&
+                      m < state->mineral_volume_fraction.size);
+      double moles = rb[m];
+      if (have_vf) {
+        double vf = state->mineral_volume_fraction.data[m];
+        double written = ((rb[m] > 0.0 ? rb[m] : 0.0) * vm0) / kCm3PerLiterRV;
+        if (only_changed && vf == written) continue;
+        moles = vf * kCm3PerLiterRV / vm0;
+      } else if (only_changed) {
+        continue;
+      }
+      if (!header) {
+        ok = AppendFormat(buf, "%s_MODIFY 0\n", keyword);
+        header = true;
+      }
+      ok = ok && AppendFormat(buf, "  -component %s\n    %s %.17g\n", engine->mineral_names[m],
+                              kinetic ? "-m" : "-moles", moles);
+    }
+  }
+  return ok;
+}
+
+/* Rebuild worker cell 0 from host data when PhreeqcRM holds no saved state for the cell
+ * (after a restart): load the cell's condition for its structure and parameters, then set
+ * the amounts from state (mineral volume fractions) and the aux_doubles restart block. */
+static int RebuildCell(PhreeqcRMEngineState* engine, AlquimiaProperties* props,
+                       AlquimiaState* state, AlquimiaAuxiliaryData* aux_data,
+                       AlquimiaEngineStatus* status) {
+  const char* fn = "phreeqc_alquimia_reactionstepoperatorsplit";
+  double* rb = RestartBlock(engine, aux_data);
+  if (engine->restart_unsupported[0] != '\0' || rb == NULL || aux_data->aux_ints.size < 1 ||
+      aux_data->aux_ints.data == NULL || aux_data->aux_ints.data[0] >= 0) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "%s: No saved PhreeqcRM state for this cell and it cannot be rebuilt (%s).", fn,
+             engine->restart_unsupported[0] != '\0' ? engine->restart_unsupported
+                                                   : "aux data missing");
+    return -1;
+  }
+  int cond = -aux_data->aux_ints.data[0] - 1;
+
+  ApplyAlquimiaPropertiesToRM(engine->rm_id, props, state);
+  RM_RunString(engine->rm_id, 1, 0, 0, "DELETE; -cell 0\n");
+  int module_cell = 0;
+  int rm_status = RM_InitialPhreeqcCell2Module(engine->rm_id, cond, &module_cell, 1);
+  if (rm_status < 0) {
+    SetRMError(status, engine->rm_id, rm_status, "Rebuild: RM_InitialPhreeqcCell2Module failed:");
+    return rm_status;
+  }
+
+  PhreeqcStringBuffer text;
+  if (!InitStringBuffer(&text, 1024)) return -1;
+  bool ok = AppendMineralModify(engine, state, rb, cond, false, &text);
+
+  /* Non-mineral kinetic reactants */
+  const double* kin = rb + engine->num_minerals;
+  bool header = false;
+  for (int k = 0; k < engine->num_aqueous_kinetics && ok; ++k) {
+    if (!IsDefined(engine, cond, "KINETICS", engine->aqueous_kinetic_names[k])) continue;
+    if (!header) ok = AppendFormat(&text, "KINETICS_MODIFY 0\n");
+    header = true;
+    ok = ok && AppendFormat(&text, "  -component %s\n    -m %.17g\n",
+                            engine->aqueous_kinetic_names[k], kin[k]);
+  }
+
+  /* Exchange and surface components: element totals and charge from species moles */
+  const double* sp_moles = kin + engine->num_aqueous_kinetics;
+  for (int pass = 0; pass < 2 && ok; ++pass) {
+    bool surface = (pass == 1);
+    const char* keyword = surface ? "SURFACE" : "EXCHANGE";
+    header = false;
+    for (int c = 0; c < engine->num_sorbed_comps && ok; ++c) {
+      if ((engine->sorbed_comp_charges[c] != NULL) != surface) continue;
+      const char* formula = SiteFormula(engine, cond, keyword, engine->sorbed_comp_sites[c]);
+      if (formula == NULL) continue;
+      if (!header) ok = AppendFormat(&text, "%s_MODIFY 0\n", keyword);
+      header = true;
+      ok = ok && AppendFormat(&text, "  -component %s\n    -totals\n", formula);
+      /* Every element of the component's species is written, even when its total is 0,
+       * so that totals left over from the condition are overwritten */
+      int ncols = SorbedColumns(engine);
+      for (int e = 0; e < ncols && ok; ++e) {
+        bool used = false;
+        double total = 0.0;
+        for (int i = 0; i < engine->num_sorbed_species; ++i) {
+          double coef = engine->sorbed_coefs[i * ncols + e];
+          if (engine->sorbed_species_comp[i] != c || coef == 0.0) continue;
+          used = true;
+          total += coef * sp_moles[i];
+        }
+        if (used) ok = AppendFormat(&text, "      %s %.17g\n", SorbedColumnName(engine, e), total);
+      }
+      double charge = 0.0;
+      for (int i = 0; i < engine->num_sorbed_species; ++i) {
+        if (engine->sorbed_species_comp[i] == c) charge += engine->sorbed_species_z[i] * sp_moles[i];
+      }
+      ok = ok && AppendFormat(&text, "    -charge_balance %.17g\n", charge);
+    }
+    /* Surface charge: sum of its components' charge */
+    for (int c = 0; surface && header && c < engine->num_sorbed_comps && ok; ++c) {
+      const char* name = engine->sorbed_comp_charges[c];
+      if (name == NULL ||
+          SiteFormula(engine, cond, keyword, engine->sorbed_comp_sites[c]) == NULL) {
+        continue;
+      }
+      bool first = true;
+      for (int c2 = 0; c2 < c; ++c2) {
+        if (engine->sorbed_comp_charges[c2] != NULL &&
+            strcmp(engine->sorbed_comp_charges[c2], name) == 0) first = false;
+      }
+      if (!first) continue;
+      double charge = 0.0;
+      for (int i = 0; i < engine->num_sorbed_species; ++i) {
+        int ci = engine->sorbed_species_comp[i];
+        if (engine->sorbed_comp_charges[ci] != NULL &&
+            strcmp(engine->sorbed_comp_charges[ci], name) == 0) {
+          charge += engine->sorbed_species_z[i] * sp_moles[i];
+        }
+      }
+      ok = AppendFormat(&text, "  -charge_component %s\n    -charge_balance %.17g\n", name,
+                        charge);
+    }
+  }
+
+  if (!ok) {
+    FreeStringBuffer(&text);
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength, "%s: Rebuild: out of memory.", fn);
+    return -1;
+  }
+  rm_status = (text.len > 0) ? RM_RunString(engine->rm_id, 1, 0, 0, text.data) : 0;
+  FreeStringBuffer(&text);
+  if (rm_status < 0) {
+    SetRMError(status, engine->rm_id, rm_status, "Rebuild: setting reactant amounts failed:");
+    return rm_status;
+  }
+
+  /* Gas phase */
+  const double* gas = sp_moles + engine->num_sorbed_species;
+  if (engine->num_gases > 0 && gas[0] >= 0.0) {
+    double vol = gas[engine->num_gases];
+    RM_SetGasCompMoles(engine->rm_id, (double*)gas);
+    RM_SetGasPhaseVolume(engine->rm_id, &vol);
+  }
   return 0;
 }
 
@@ -1009,7 +1535,14 @@ void phreeqc_alquimia_setup(const char* input_filename,
     engine->num_sorbed = 0;
   }
 
-  /* 8. Configure SELECTED_OUTPUT 333 / USER_PUNCH 333 on workers */
+  /* 8. What is needed to rebuild a cell from host data (restart) */
+  if (DiscoverRestartInfo(engine, status) < 0) {
+    RM_Destroy(engine->rm_id);
+    FreePhreeqcEngineState(engine);
+    return;
+  }
+
+  /* 9. Configure SELECTED_OUTPUT 333 / USER_PUNCH 333 on workers */
   if (!ConfigureSelectedOutput(engine)) {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
@@ -1025,8 +1558,13 @@ void phreeqc_alquimia_setup(const char* input_filename,
                             engine->num_aqueous_kinetics +   /* kinetic rate */
                             2 * engine->num_primary +        /* primary molal + gamma */
                             2 * engine->num_aqueous_complexes + /* secondary molal + gamma */
-                            engine->num_gases +              /* gas partial pressure */
-                            1;                               /* elapsed time (last slot) */
+                            engine->num_gases;               /* gas partial pressure */
+  /* Restart block: mineral, kinetic reactant and sorbed species moles, gas moles + volume */
+  engine->restart_aux_offset = engine->num_aux_doubles;
+  engine->num_aux_doubles += engine->num_minerals + engine->num_aqueous_kinetics +
+                             engine->num_sorbed_species + engine->num_gases +
+                             (engine->num_gases > 0 ? 1 : 0);
+  engine->num_aux_doubles += 1;                              /* elapsed time (last slot) */
 
   /* Pass cached sizes to Alquimia API */
   sizes->num_primary = engine->num_primary;
@@ -1221,28 +1759,42 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
   void** pft_engine_state_ptr = (void**)pft_engine_state;
   PhreeqcRMEngineState* engine = (PhreeqcRMEngineState*)(*pft_engine_state_ptr);
 
-  /* 0. Restore cell state from previous time step, or cold-start condition on step 1 */
+  /* 0. Load the cell: its saved state from the previous step, the condition state on the
+   * first step, or, when PhreeqcRM has neither (after a restart), rebuild it from state
+   * and aux_data. */
+  double* elapsed = ElapsedTimeSlot(engine, aux_data);
+  int cond_key = (aux_data != NULL && aux_data->aux_ints.size > 0 &&
+                  aux_data->aux_ints.data != NULL) ? aux_data->aux_ints.data[0] : 0;
   int rm_status = RM_StateApply(engine->rm_id, natural_id);
-  if (rm_status < 0) {
-    if (aux_data != NULL && aux_data->aux_ints.size > 0 &&
-        aux_data->aux_ints.data != NULL && aux_data->aux_ints.data[0] < 0) {
-      rm_status = RM_StateApply(engine->rm_id, aux_data->aux_ints.data[0]);
+  if (rm_status < 0 && cond_key < 0 &&
+      (elapsed == NULL || *elapsed == 0.0)) {
+    rm_status = RM_StateApply(engine->rm_id, cond_key);
+  }
+  if (rm_status >= 0) {
+    /* Minerals whose volume fraction the host changed since the last step */
+    double* rb = RestartBlock(engine, aux_data);
+    PhreeqcStringBuffer text;
+    if (rb != NULL && InitStringBuffer(&text, 256)) {
+      bool ok = AppendMineralModify(engine, state, rb, (cond_key < 0) ? -cond_key - 1 : -1,
+                                    true, &text);
+      if (ok && text.len > 0) rm_status = RM_RunString(engine->rm_id, 1, 0, 0, text.data);
+      FreeStringBuffer(&text);
+      if (rm_status < 0) {
+        SetRMError(status, engine->rm_id, rm_status,
+                   "phreeqc_alquimia_reactionstepoperatorsplit: setting mineral amounts failed:");
+        status->converged = false;
+        return;
+      }
     }
-    if (rm_status < 0) {
-      status->error = rm_status;
-      snprintf(status->message, kAlquimiaMaxStringLength,
-               "phreeqc_alquimia_reactionstepoperatorsplit: Failed to apply initial state for natural_id %d.",
-               natural_id);
-      status->converged = false;
-      return;
-    }
+  } else if (RebuildCell(engine, props, state, aux_data, status) < 0) {
+    status->converged = false;
+    return;
   }
 
   /* 1. Push time and thermodynamic / porous-media properties. Alquimia passes only
    * delta_t, so each cell's elapsed time since ProcessCondition is kept in its
    * aux_doubles. PhreeqcRM's time is the end of the step (the step runs from
    * time - delta_t), which makes SIM_TIME / TOTAL_TIME in RATES cumulative. */
-  double* elapsed = ElapsedTimeSlot(engine, aux_data);
   double end_time = ((elapsed != NULL) ? *elapsed : 0.0) + delta_t;
   RM_SetTime(engine->rm_id, end_time);
   RM_SetTimeStep(engine->rm_id, delta_t);
