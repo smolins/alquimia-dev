@@ -10,6 +10,11 @@ add_executable(transport TransportDriver.c DriverOutput.c transport.c ini.c)
 target_link_libraries(transport alquimia;${ALQUIMIA_TPLS})
 add_dependencies(transport alquimia)
 
+if (ALQUIMIA_HAVE_PHREEQC)
+  # PhreeqcRM is C++: link with the C++ compiler, which adds its runtime.
+  set_target_properties(batch_chem transport PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+
 # Install executables.
 install(TARGETS batch_chem transport DESTINATION bin)
 
