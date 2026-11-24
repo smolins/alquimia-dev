@@ -344,9 +344,11 @@ static void test_LifecycleAndMasterSpeciesMapping(void) {
 
   chem.ProcessCondition(&engine_state, &cond, &props, &state, &aux_data, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  ALQUIMIA_ASSERT(status.message[0] == '\0'); /* Setup's "Success." is not left behind */
 
   chem.ReactionStepOperatorSplit(&engine_state, 10.0, &props, &state, &aux_data, 0, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  ALQUIMIA_ASSERT(status.message[0] == '\0');
   ALQUIMIA_ASSERT(status.converged == true);
 
   chem.GetAuxiliaryOutput(&engine_state, &props, &state, &aux_data, &aux_out, &status);
@@ -997,6 +999,14 @@ static void test_ErrorHandling(void) {
   strcpy(missing_cond.name, "cond_99");
   chem.ProcessCondition(&engine_state, &missing_cond, &props, &state, &aux_data, &status);
   ALQUIMIA_ASSERT(status.error != kAlquimiaNoError);
+
+  /* A condition name without a trailing number must not default to condition 1 */
+  AlquimiaGeochemicalCondition unnumbered_cond;
+  AllocateAlquimiaGeochemicalCondition(strlen("initial"), 0, 0, &unnumbered_cond);
+  strcpy(unnumbered_cond.name, "initial");
+  chem.ProcessCondition(&engine_state, &unnumbered_cond, &props, &state, &aux_data, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaErrorUnknownConstraintName);
+  FreeAlquimiaGeochemicalCondition(&unnumbered_cond);
 
   chem.Shutdown(&engine_state, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);

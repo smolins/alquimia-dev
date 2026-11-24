@@ -11,6 +11,7 @@
 #include "IPhreeqc.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -114,6 +115,19 @@ static void FreePhreeqcEngineState(PhreeqcRMEngineState* engine) {
   free(engine);
 }
 
+/* Release a partially set-up engine. With a message, also set the status. */
+static void AbortSetup(PhreeqcRMEngineState* engine, AlquimiaEngineStatus* status,
+                       const char* msg) {
+  if (msg != NULL) {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength, "phreeqc_alquimia_setup: %s", msg);
+  }
+  RM_Destroy(engine->rm_id);
+  FreePhreeqcEngineState(engine);
+}
+
+static const char* const kOutOfMemory = "Out of memory.";
+
 static bool StringArrayContains(char* const* arr, int count, const char* target) {
   for (int i = 0; i < count; ++i) {
     if (arr[i] != NULL && AlquimiaCaseInsensitiveStringCompare(arr[i], target)) {
@@ -141,6 +155,27 @@ static void SetRMError(AlquimiaEngineStatus* status, int rm_id, int code,
   status->error = code;
   snprintf(status->message, kAlquimiaMaxStringLength, "%s %s%s", what,
            (worker_msg != NULL) ? worker_msg : "", rm_msg);
+}
+
+/* Replace worker cell 0 with the definitions numbered cond in InitialPhreeqc (SOLUTION
+ * and every reactant with that number). */
+static int LoadConditionIntoCell(int rm_id, int cond, const char* fn,
+                                 AlquimiaEngineStatus* status) {
+  char what[256];
+  int rm_status = RM_RunString(rm_id, 1, 0, 0, "DELETE; -cell 0\n");
+  if (rm_status < 0) {
+    snprintf(what, sizeof(what), "%s: DELETE of cell 0 failed:", fn);
+    SetRMError(status, rm_id, rm_status, what);
+    return rm_status;
+  }
+  int module_cell = 0;
+  rm_status = RM_InitialPhreeqcCell2Module(rm_id, cond, &module_cell, 1);
+  if (rm_status < 0) {
+    snprintf(what, sizeof(what),
+             "%s: RM_InitialPhreeqcCell2Module failed for condition %d:", fn, cond);
+    SetRMError(status, rm_id, rm_status, what);
+  }
+  return rm_status;
 }
 
 /* Read a PHREEQC input file, extract any top-level DATABASE directive (resolving
@@ -480,7 +515,11 @@ static void ReadInitialDefinitions(PhreeqcRMEngineState* engine) {
       if (engine->num_defined_comps == capacity) {
         capacity = (capacity == 0) ? 16 : 2 * capacity;
         char** grown = (char**)realloc(engine->defined_comps, (size_t)capacity * sizeof(char*));
-        if (grown == NULL) break;
+        if (grown == NULL) {
+          SetRestartUnsupported(engine, "out of memory reading the definitions");
+          free(text);
+          return;
+        }
         engine->defined_comps = grown;
       }
       char entry[400];
@@ -504,7 +543,11 @@ static void ReadInitialDefinitions(PhreeqcRMEngineState* engine) {
       if (engine->num_defined_comps == capacity) {
         capacity = (capacity == 0) ? 16 : 2 * capacity;
         char** grown = (char**)realloc(engine->defined_comps, (size_t)capacity * sizeof(char*));
-        if (grown == NULL) break;
+        if (grown == NULL) {
+          SetRestartUnsupported(engine, "out of memory reading the definitions");
+          free(text);
+          return;
+        }
         engine->defined_comps = grown;
       }
       char entry[600];
@@ -1183,13 +1226,8 @@ static int RebuildCell(PhreeqcRMEngineState* engine, AlquimiaProperties* props,
   int cond = -aux_data->aux_ints.data[0] - 1;
 
   ApplyAlquimiaPropertiesToRM(engine->rm_id, props, state);
-  RM_RunString(engine->rm_id, 1, 0, 0, "DELETE; -cell 0\n");
-  int module_cell = 0;
-  int rm_status = RM_InitialPhreeqcCell2Module(engine->rm_id, cond, &module_cell, 1);
-  if (rm_status < 0) {
-    SetRMError(status, engine->rm_id, rm_status, "Rebuild: RM_InitialPhreeqcCell2Module failed:");
-    return rm_status;
-  }
+  int rm_status = LoadConditionIntoCell(engine->rm_id, cond, fn, status);
+  if (rm_status < 0) return rm_status;
 
   PhreeqcStringBuffer text;
   if (!InitStringBuffer(&text, 1024)) return -1;
@@ -1350,19 +1388,16 @@ void phreeqc_alquimia_setup(const char* input_filename,
    * workers, InitialPhreeqc, and Utility instances. */
   int rm_status = LoadDatabaseAndRunInputFile(engine->rm_id, input_filename, status);
   if (rm_status < 0) {
-    RM_Destroy(engine->rm_id);
-    FreePhreeqcEngineState(engine);
+    AbortSetup(engine, status, NULL);
     return;
   }
 
   /* Discover components, species, phases, surfaces, exchangers, gases, and kinetics */
   engine->num_primary = RM_FindComponents(engine->rm_id);
   if (engine->num_primary < 0) {
-    status->error = engine->num_primary;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_setup: RM_FindComponents failed.");
-    RM_Destroy(engine->rm_id);
-    FreePhreeqcEngineState(engine);
+    SetRMError(status, engine->rm_id, engine->num_primary,
+               "phreeqc_alquimia_setup: RM_FindComponents failed:");
+    AbortSetup(engine, status, NULL);
     return;
   }
 
@@ -1372,6 +1407,10 @@ void phreeqc_alquimia_setup(const char* input_filename,
   if (engine->num_primary > 0) {
     engine->primary_names = (char**)calloc((size_t)engine->num_primary, sizeof(char*));
     engine->primary_species_idx = (int*)malloc((size_t)engine->num_primary * sizeof(int));
+    if (engine->primary_names == NULL || engine->primary_species_idx == NULL) {
+      AbortSetup(engine, status, kOutOfMemory);
+      return;
+    }
     for (int i = 0; i < engine->num_primary; ++i) {
       name_buf[0] = '\0';
       RM_GetComponent(engine->rm_id, i, name_buf, (int)sizeof(name_buf));
@@ -1386,6 +1425,12 @@ void phreeqc_alquimia_setup(const char* input_filename,
   if (engine->total_species > 0) {
     char** all_sp_names = (char**)calloc((size_t)engine->total_species, sizeof(char*));
     bool* claimed = (bool*)calloc((size_t)engine->total_species, sizeof(bool));
+    if (all_sp_names == NULL || claimed == NULL) {
+      free(all_sp_names);
+      free(claimed);
+      AbortSetup(engine, status, kOutOfMemory);
+      return;
+    }
     for (int i = 0; i < engine->total_species; ++i) {
       name_buf[0] = '\0';
       RM_GetSpeciesName(engine->rm_id, i, name_buf, (int)sizeof(name_buf));
@@ -1395,8 +1440,7 @@ void phreeqc_alquimia_setup(const char* input_filename,
     if (FindPrimarySpecies(engine, all_sp_names, status) < 0) {
       FreeStringArray(&all_sp_names, engine->total_species);
       free(claimed);
-      RM_Destroy(engine->rm_id);
-      FreePhreeqcEngineState(engine);
+      AbortSetup(engine, status, NULL);
       return;
     }
     for (int c = 0; c < engine->num_primary; ++c) {
@@ -1410,6 +1454,12 @@ void phreeqc_alquimia_setup(const char* input_filename,
     engine->num_aqueous_complexes = sec_count;
     if (sec_count > 0) {
       engine->secondary_species_idx = (int*)malloc((size_t)sec_count * sizeof(int));
+      if (engine->secondary_species_idx == NULL) {
+        FreeStringArray(&all_sp_names, engine->total_species);
+        free(claimed);
+        AbortSetup(engine, status, kOutOfMemory);
+        return;
+      }
       int pos = 0;
       for (int i = 0; i < engine->total_species; ++i) {
         if (!claimed[i]) {
@@ -1429,6 +1479,10 @@ void phreeqc_alquimia_setup(const char* input_filename,
   if (engine->num_gases < 0) engine->num_gases = 0;
   if (engine->num_gases > 0) {
     engine->gas_names = (char**)calloc((size_t)engine->num_gases, sizeof(char*));
+    if (engine->gas_names == NULL) {
+      AbortSetup(engine, status, kOutOfMemory);
+      return;
+    }
     for (int g = 0; g < engine->num_gases; ++g) {
       name_buf[0] = '\0';
       RM_GetGasComponentsName(engine->rm_id, g, name_buf, (int)sizeof(name_buf));
@@ -1442,6 +1496,10 @@ void phreeqc_alquimia_setup(const char* input_filename,
   char** si_phase_names = NULL;
   if (si_count > 0) {
     si_phase_names = (char**)calloc((size_t)si_count, sizeof(char*));
+    if (si_phase_names == NULL) {
+      AbortSetup(engine, status, kOutOfMemory);
+      return;
+    }
     for (int i = 0; i < si_count; ++i) {
       name_buf[0] = '\0';
       RM_GetSIName(engine->rm_id, i, name_buf, (int)sizeof(name_buf));
@@ -1462,6 +1520,13 @@ void phreeqc_alquimia_setup(const char* input_filename,
   }
   if (raw_kin_count > 0) {
     engine->aqueous_kinetic_names = (char**)calloc((size_t)raw_kin_count, sizeof(char*));
+  }
+  if ((max_minerals > 0 &&
+       (engine->mineral_names == NULL || engine->mineral_is_kinetic == NULL)) ||
+      (raw_kin_count > 0 && engine->aqueous_kinetic_names == NULL)) {
+    FreeStringArray(&si_phase_names, si_count);
+    AbortSetup(engine, status, kOutOfMemory);
+    return;
   }
 
   for (int i = 0; i < eq_count; ++i) {
@@ -1501,6 +1566,10 @@ void phreeqc_alquimia_setup(const char* input_filename,
   if (surf_sp_count < 0) surf_sp_count = 0;
   if (surf_sp_count > 0) {
     engine->surface_site_names = (char**)calloc((size_t)surf_sp_count, sizeof(char*));
+    if (engine->surface_site_names == NULL) {
+      AbortSetup(engine, status, kOutOfMemory);
+      return;
+    }
     for (int i = 0; i < surf_sp_count; ++i) {
       name_buf[0] = '\0';
       RM_GetSurfaceType(engine->rm_id, i, name_buf, (int)sizeof(name_buf));
@@ -1517,6 +1586,10 @@ void phreeqc_alquimia_setup(const char* input_filename,
   if (exch_sp_count < 0) exch_sp_count = 0;
   if (exch_sp_count > 0) {
     engine->ion_exchange_names = (char**)calloc((size_t)exch_sp_count, sizeof(char*));
+    if (engine->ion_exchange_names == NULL) {
+      AbortSetup(engine, status, kOutOfMemory);
+      return;
+    }
     for (int i = 0; i < exch_sp_count; ++i) {
       name_buf[0] = '\0';
       RM_GetExchangeName(engine->rm_id, i, name_buf, (int)sizeof(name_buf));
@@ -1537,18 +1610,13 @@ void phreeqc_alquimia_setup(const char* input_filename,
 
   /* 8. What is needed to rebuild a cell from host data (restart) */
   if (DiscoverRestartInfo(engine, status) < 0) {
-    RM_Destroy(engine->rm_id);
-    FreePhreeqcEngineState(engine);
+    AbortSetup(engine, status, NULL);
     return;
   }
 
   /* 9. Configure SELECTED_OUTPUT 333 / USER_PUNCH 333 on workers */
   if (!ConfigureSelectedOutput(engine)) {
-    status->error = kAlquimiaErrorEngineIntegrity;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_setup: Failed to configure SELECTED_OUTPUT / USER_PUNCH.");
-    RM_Destroy(engine->rm_id);
-    FreePhreeqcEngineState(engine);
+    AbortSetup(engine, status, "Failed to configure SELECTED_OUTPUT / USER_PUNCH.");
     return;
   }
 
@@ -1656,20 +1724,17 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
     return;
   }
 
-  /* Parse trailing non-negative condition number from condition->name (defaults to 1) */
-  int condition_index = 1;
+  /* The condition number is the trailing digits of the name (e.g. "initial_1" -> 1) */
   const char* p = condition->name + strlen(condition->name);
   while (p > condition->name && isdigit((unsigned char)*(p - 1))) {
     p--;
   }
-  if (*p != '\0') {
-    condition_index = atoi(p);
-  }
-  if (condition_index < 0) {
-    status->error = kAlquimiaErrorEngineIntegrity;
+  long condition_index = (*p != '\0') ? strtol(p, NULL, 10) : -1;
+  if (condition_index < 0 || condition_index > INT_MAX / 2) {
+    status->error = kAlquimiaErrorUnknownConstraintName;
     snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_processcondition: Invalid negative condition index %d parsed from '%s'.",
-             condition_index, condition->name);
+             "phreeqc_alquimia_processcondition: Condition name '%s' must end in the number of "
+             "its PHREEQC definitions (e.g. 'initial_1').", condition->name);
     return;
   }
 
@@ -1677,19 +1742,9 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
    * so PhreeqcRM scales solution volume (saturation * porosity * RV) consistently. */
   ApplyAlquimiaPropertiesToRM(engine->rm_id, props, state);
 
-  /* Clear any previous reactants in worker cell 0, then transfer SOLUTION and all
-   * matching reactants (EQUILIBRIUM_PHASES, EXCHANGE, SURFACE, GAS_PHASE,
-   * SOLID_SOLUTIONS, KINETICS) defined for condition_index in InitialPhreeqc. */
-  RM_RunString(engine->rm_id, 1, 0, 0, "DELETE; -cell 0\n");
-  int module_cell = 0;
-  int rm_status = RM_InitialPhreeqcCell2Module(engine->rm_id, condition_index, &module_cell, 1);
-  if (rm_status < 0) {
-    status->error = rm_status;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "phreeqc_alquimia_processcondition: RM_InitialPhreeqcCell2Module failed for condition '%s' (index %d).",
-             condition->name, condition_index);
-    return;
-  }
+  int rm_status = LoadConditionIntoCell(engine->rm_id, (int)condition_index,
+                                        "phreeqc_alquimia_processcondition", status);
+  if (rm_status < 0) return;
 
   /* Run a zero-length reaction step (delta_t = 0) so initial speciation, equilibrium
    * phases, and SELECTED_OUTPUT 333 are computed at t = 0 without advancing kinetics. */
@@ -1704,7 +1759,7 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
 
   /* Encode a strictly negative state index -(condition_index + 1) so condition 0
    * maps to -1 and never collides with non-negative cell natural_ids (>= 0). */
-  int state_index = -(condition_index + 1);
+  int state_index = -((int)condition_index + 1);
   rm_status = RM_StateSave(engine->rm_id, state_index);
   if (rm_status < 0) {
     status->error = rm_status;
@@ -1732,6 +1787,7 @@ void phreeqc_alquimia_processcondition(void* pft_engine_state,
   if (elapsed != NULL) *elapsed = 0.0;
 
   status->error = kAlquimiaNoError;
+  status->message[0] = '\0';
 }
 
 void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
@@ -1843,6 +1899,7 @@ void phreeqc_alquimia_reactionstepoperatorsplit(void* pft_engine_state,
   if (elapsed != NULL) *elapsed = end_time;
 
   status->error = kAlquimiaNoError;
+  status->message[0] = '\0';
   status->converged = true;
   status->num_rhs_evaluations = 1;
   status->num_jacobian_evaluations = 1;
@@ -1961,6 +2018,7 @@ void phreeqc_alquimia_getauxiliaryoutput(void* pft_engine_state,
   }
 
   status->error = kAlquimiaNoError;
+  status->message[0] = '\0';
 }
 
 void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
@@ -2033,4 +2091,5 @@ void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
   }
 
   status->error = kAlquimiaNoError;
+  status->message[0] = '\0';
 }
