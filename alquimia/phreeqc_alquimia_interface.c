@@ -157,6 +157,13 @@ static void SetRMError(AlquimiaEngineStatus* status, int rm_id, int code,
            (worker_msg != NULL) ? worker_msg : "", rm_msg);
 }
 
+static bool FileExists(const char* path) {
+  FILE* fp = fopen(path, "rb");
+  if (fp == NULL) return false;
+  fclose(fp);
+  return true;
+}
+
 /* Replace worker cell 0 with the definitions numbered cond in InitialPhreeqc (SOLUTION
  * and every reactant with that number). */
 static int LoadConditionIntoCell(int rm_id, int cond, const char* fn,
@@ -308,37 +315,31 @@ static int LoadDatabaseAndRunInputFile(int rm_id,
 
   free(raw_buf);
 
-  /* Resolve and load database */
+  /* Resolve the database: relative to the input file's directory if it exists there,
+   * else as given (absolute or CWD-relative). A file with no DATABASE line must define
+   * its own SOLUTION_MASTER_SPECIES and is then loaded as its own database. */
   char resolved_db[2048];
   if (db_path[0] != '\0') {
-    if (db_path[0] == '/' || input_dir[0] == '\0') {
+    snprintf(resolved_db, sizeof(resolved_db), "%s/%s", input_dir, db_path);
+    if (db_path[0] == '/' || input_dir[0] == '\0' || !FileExists(resolved_db)) {
       snprintf(resolved_db, sizeof(resolved_db), "%s", db_path);
-    } else {
-      snprintf(resolved_db, sizeof(resolved_db), "%s/%s", input_dir, db_path);
-      FILE* test_fp = fopen(resolved_db, "rb");
-      if (test_fp != NULL) {
-        fclose(test_fp);
-      } else {
-        /* Fallback to CWD-relative path */
-        snprintf(resolved_db, sizeof(resolved_db), "%s", db_path);
-      }
     }
   } else if (has_inline_master_species) {
-    /* Self-contained PHREEQC file defining its own SOLUTION_MASTER_SPECIES */
     snprintf(resolved_db, sizeof(resolved_db), "%s", input_filename);
   } else {
-    /* Default to phreeqc.dat in input_dir or CWD */
-    if (input_dir[0] != '\0') {
-      snprintf(resolved_db, sizeof(resolved_db), "%s/phreeqc.dat", input_dir);
-      FILE* test_fp = fopen(resolved_db, "rb");
-      if (test_fp != NULL) {
-        fclose(test_fp);
-      } else {
-        snprintf(resolved_db, sizeof(resolved_db), "phreeqc.dat");
-      }
-    } else {
-      snprintf(resolved_db, sizeof(resolved_db), "phreeqc.dat");
-    }
+    FreeStringBuffer(&cleaned_input);
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_setup: '%s' has no DATABASE line (and no "
+             "SOLUTION_MASTER_SPECIES of its own).", input_filename);
+    return -1;
+  }
+  if (!FileExists(resolved_db)) {
+    FreeStringBuffer(&cleaned_input);
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "phreeqc_alquimia_setup: Database '%s' not found.", resolved_db);
+    return -1;
   }
 
   int db_status = RM_LoadDatabase(rm_id, resolved_db);

@@ -966,6 +966,20 @@ static void test_ErrorHandling(void) {
   ALQUIMIA_ASSERT(status.error != kAlquimiaNoError);
   ALQUIMIA_ASSERT(engine_state == NULL);
 
+  /* No DATABASE line, and no SOLUTION_MASTER_SPECIES to serve as one */
+  ALQUIMIA_ASSERT(WriteTextFile("ut_nodb.pqi", "SOLUTION 1\n  pH 7\nEND\n"));
+  chem.Setup("ut_nodb.pqi", true, &engine_state, &sizes, &func, &status);
+  ALQUIMIA_ASSERT(status.error != kAlquimiaNoError);
+  ALQUIMIA_ASSERT(strstr(status.message, "no DATABASE line") != NULL);
+  ALQUIMIA_ASSERT(engine_state == NULL);
+
+  /* DATABASE that does not exist */
+  ALQUIMIA_ASSERT(WriteTextFile("ut_baddb.pqi", "DATABASE no_such_db.dat\nSOLUTION 1\nEND\n"));
+  chem.Setup("ut_baddb.pqi", true, &engine_state, &sizes, &func, &status);
+  ALQUIMIA_ASSERT(status.error != kAlquimiaNoError);
+  ALQUIMIA_ASSERT(strstr(status.message, "no_such_db.dat' not found") != NULL);
+  ALQUIMIA_ASSERT(engine_state == NULL);
+
   /* NULL engine_state guard */
   chem.GetProblemMetaData(&engine_state, NULL, &status);
   ALQUIMIA_ASSERT(status.error == kAlquimiaErrorEngineIntegrity);
