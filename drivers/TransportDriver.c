@@ -706,12 +706,13 @@ static int Run_OperatorSplit(TransportDriver* driver)
         double phiC = phi * driver->advected_chem_state.total_mobile.data[c] -
                       dt * (F_right - F_left) / dx;
         driver->advected_chem_state.total_mobile.data[c] = phiC / phi;
-        driver->advected_chem_state.total_mobile.data[c] = Max(driver->advected_chem_state.total_mobile.data[c], 1e-20); // Floor it at a tiny positive value.
+        if (driver->chem_metadata.positivity.data[c] != 0)
+          driver->advected_chem_state.total_mobile.data[c] = Max(driver->advected_chem_state.total_mobile.data[c], 1e-20); // Floor strictly positive components.
 //printf("phi = %g, C = %g, phiC = %g, phi* = %g\n", phi, driver->advected_chem_state.total_mobile.data[c], phiC, driver->advected_chem_state.total_mobile.data[c]);
       }
 
       // Do the chemistry step, using the advected state as input.
-      natural_id = -999;
+      natural_id = i;
       driver->chem.ReactionStepOperatorSplit(&driver->chem_engine,
                                              dt, &driver->chem_properties[i],
                                              &driver->advected_chem_state,

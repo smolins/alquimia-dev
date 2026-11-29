@@ -1,0 +1,29 @@
+DATABASE surface-complexation-phreeqc.dat
+
+# Two-site non-electrostatic Zn surface complexation (Feoh_w = 0.76355, Feoh_s = 0.01908 mol/m^3)
+RATES
+  Halite
+  -start
+  10 SAVE 0.0
+  -end
+
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 6.0
+  Cl 1.0e-5 Halite 0.0
+  Na 1.0e-1 charge
+  N  1.0e-1
+  Zn 1.0e-6
+
+KINETICS 1
+  Halite
+    -m0 3.701647e-4
+    -m  3.701647e-4
+
+SURFACE 1
+  Feoh_wOH 7.6355e-4 1.0 1.0
+  Feoh_sOH 1.9080e-5
+  -no_edl
+  -equilibrate 1
+END

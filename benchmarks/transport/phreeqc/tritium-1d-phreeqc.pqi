@@ -1,0 +1,38 @@
+DATABASE tritium-phreeqc.dat
+
+# First-order Tritium decay (k = 1.78577e-9 s^-1, t_1/2 = 12.32 yr)
+RATES
+  Tritium_Decay
+  -start
+  10 rate = 1.78577e-9 * TOT("Tritium") * TOT("water")
+  20 SAVE rate * TIME
+  -end
+
+# West boundary condition (1e-3 M)
+SOLUTION 0
+  temp 25.0
+  units mol/L
+  pH 7.0 charge
+  Tritium 1.0e-3
+
+# Initial domain condition (1e-20 M) with active decay kinetics
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 7.0 charge
+  Tritium 1.0e-20
+
+KINETICS 1
+  Tritium_Decay
+    -formula Tritium -1.0
+    -m0 1.0
+    -m  1.0
+    -tol 1.0e-11
+
+# East boundary condition (1e-15 M)
+SOLUTION 2
+  temp 25.0
+  units mol/L
+  pH 7.0 charge
+  Tritium 1.0e-15
+END

@@ -1,0 +1,39 @@
+DATABASE calcite-phreeqc.dat
+
+# 1D kinetic Calcite dissolution (k = 1e-9 mol/m^2/s, A = 100 m^2/m^3, VF = 1e-5)
+RATES
+  Calcite
+  -start
+  10 si_cc = SI("Calcite")
+  20 IF (m <= 0.0 AND si_cc < 0.0) THEN GOTO 60
+  30 rate = 1.0e-10 * (1.0 - 10^si_cc)
+  40 moles = rate * TIME
+  50 IF (moles > m) THEN moles = m
+  55 SAVE moles
+  56 GOTO 70
+  60 SAVE 0.0
+  70 END
+  -end
+
+# Acidic west inlet (pH = 5.0, C = 1e-3 M, Ca charge balanced)
+SOLUTION 0
+  temp 25.0
+  units mol/L
+  pH 5.0
+  C  1.0e-3
+  Ca 1.0e-6 charge
+
+# Initial Calcite- & CO2(g)-equilibrated column
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 8.0184 charge
+  C  1.0e-3 CO2(g) -3.0
+  Ca 5.0e-4 Calcite 0.0
+
+KINETICS 1
+  Calcite
+    -m0 2.7075324e-4
+    -m  2.7075324e-4
+  -cvode true
+END

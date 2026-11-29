@@ -1,5 +1,12 @@
 include(ExternalProject)
 
+# Chemistry engines options
+option(XSDK_WITH_PFLOTRAN "Enables support for the PFlotran chemistry engine [ON]." ON)
+option(XSDK_WITH_CRUNCHFLOW "Enables support for the CrunchFlow chemistry engine [ON]." ON)
+option(XSDK_WITH_PHREEQC "Enables support for the PhreeqcRM chemistry engine [ON]." ON)
+option(XSDK_WITH_ONNX "Enables support for the ONNX Runtime chemistry engine [ON]." ON)
+option(ALQUIMIA_BUILD_STANDALONE_ENGINES "Build standalone versions of requested chemistry engines [OFF]." OFF)
+
 # Set the install directory for dependencies
 set(INSTALL_DIR "${CMAKE_BINARY_DIR}/install")
 
@@ -14,18 +21,12 @@ set(COMMON_CMAKE_ARGS
     -DCMAKE_BUILD_RPATH=${INSTALL_DIR}/lib
 )
 
-# Chemistry engines options
-option(XSDK_WITH_PFLOTRAN "Enables support for the PFlotran chemistry engine [ON]." ON)
-option(XSDK_WITH_CRUNCHFLOW "Enables support for the CrunchFlow chemistry engine [ON]." ON)
-option(XSDK_WITH_ONNX "Enables support for the ONNX Runtime chemistry engine [ON]." ON)
-option(ALQUIMIA_BUILD_STANDALONE_ENGINES "Build standalone versions of requested chemistry engines [OFF]." OFF)
-
-if (NOT XSDK_WITH_PFLOTRAN AND NOT XSDK_WITH_CRUNCHFLOW AND NOT XSDK_WITH_ONNX)
-  message(FATAL_ERROR "At least one chemistry engine must be enabled (XSDK_WITH_PFLOTRAN, XSDK_WITH_CRUNCHFLOW, or XSDK_WITH_ONNX).")
+if (NOT XSDK_WITH_PFLOTRAN AND NOT XSDK_WITH_CRUNCHFLOW AND NOT XSDK_WITH_PHREEQC AND NOT XSDK_WITH_ONNX)
+  message(FATAL_ERROR "At least one chemistry engine must be enabled (XSDK_WITH_PFLOTRAN, XSDK_WITH_CRUNCHFLOW, XSDK_WITH_PHREEQC, or XSDK_WITH_ONNX).")
 endif()
 
 # Only search for and compile HDF5, BLAS, LAPACK, and PETSc if traditional physical
-# engines are enabled. For pure machine learning/ONNX configurations, these are bypassed.
+# engines are enabled. For PhreeqcRM-only or ONNX-only configurations, these are bypassed.
 if (XSDK_WITH_PFLOTRAN OR XSDK_WITH_CRUNCHFLOW)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -36,7 +37,11 @@ if (XSDK_WITH_PFLOTRAN OR XSDK_WITH_CRUNCHFLOW)
     set(PETSC_HDF5_ARGS "--with-hdf5=1")
   else()
     message(STATUS "HDF5 not found, will be downloaded by PETSc")
-    set(PETSC_HDF5_ARGS "--download-hdf5=1")
+    if(ALQUIMIA_BUILD_STANDALONE_ENGINES)
+      set(PETSC_HDF5_ARGS "--download-hdf5=1" "--with-hdf5-fortran-bindings=1")
+    else()
+      set(PETSC_HDF5_ARGS "--download-hdf5=1")
+    endif()
   endif()
 
   find_package(BLAS QUIET)
@@ -133,6 +138,13 @@ if (XSDK_WITH_PFLOTRAN)
           "HDF5_LIB=${HDF5_LDFLAGS_DIR}"
           "HDF5_INCLUDE=${HDF5_INCFLAGS}"
           "LIBS=-L${HDF5_LDFLAGS_DIR} -lhdf5hl_fortran -lhdf5_hl -lhdf5_fortran -lhdf5 -lz")
+    else()
+      # PETSc downloaded and built HDF5, so it lives in our INSTALL_DIR
+      set(PFLOTRAN_STANDALONE_EXTRA_MAKE_ARGS 
+          "have_hdf5=1"
+          "HDF5_LIB=${INSTALL_DIR}/lib"
+          "HDF5_INCLUDE=${INSTALL_DIR}/include"
+          "LIBS=-L${INSTALL_DIR}/lib -lhdf5hl_fortran -lhdf5_hl -lhdf5_fortran -lhdf5 -lz")
     endif()
 
     ExternalProject_Add(pflotran_standalone
@@ -182,7 +194,7 @@ if (XSDK_WITH_CRUNCHFLOW)
         PREFIX ${CMAKE_BINARY_DIR}/external/crunchflow_standalone
         CONFIGURE_COMMAND ""
         UPDATE_DISCONNECTED 1
-        PATCH_COMMAND sed -i "s/chkopts//g" source/Makefile
+        PATCH_COMMAND perl -pi -e "s/chkopts//g" source/Makefile
         BUILD_COMMAND make -j1 -C source CrunchMain PETSC_DIR=${INSTALL_DIR} PETSC_ARCH=""
         BUILD_IN_SOURCE 1
         INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory ${INSTALL_DIR}/bin
@@ -341,6 +353,42 @@ if (XSDK_WITH_ONNX)
 else()
   # Gracefully report ONNX exclusion to the inner build system
   list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_ONNX=OFF)
+endif()
+
+# PhreeqcRM
+if (XSDK_WITH_PHREEQC)
+  ExternalProject_Add(phreeqcrm
+      GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqcrm.git
+      GIT_TAG v3.9.0
+      PREFIX ${CMAKE_BINARY_DIR}/external/phreeqcrm
+      CMAKE_ARGS
+          ${COMMON_CMAKE_ARGS}
+          -DBUILD_SHARED_LIBS=OFF
+          -DPHREEQCRM_BUILD_MPI=OFF
+          -DPHREEQCRM_DISABLE_OPENMP=ON
+          -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+          -DCMAKE_INSTALL_LIBDIR=lib
+  )
+  if (ALQUIMIA_BUILD_STANDALONE_ENGINES)
+    ExternalProject_Add(phreeqc_standalone
+        GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqc3.git
+        GIT_TAG v3.9.0
+        PREFIX ${CMAKE_BINARY_DIR}/external/phreeqc_standalone
+        CMAKE_ARGS
+            ${COMMON_CMAKE_ARGS}
+            -DBUILD_TESTING=OFF
+        INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory ${INSTALL_DIR}/bin
+                COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/phreeqc ${INSTALL_DIR}/bin/phreeqc
+    )
+  endif()
+
+  list(APPEND ALQUIMIA_DEPS phreeqcrm)
+  list(APPEND ALQUIMIA_EXTRA_ARGS 
+       -DXSDK_WITH_PHREEQC=ON
+       -DTPL_PHREEQC_LIBRARIES=${INSTALL_DIR}/lib/libPhreeqcRM.a
+       -DTPL_PHREEQC_INCLUDE_DIRS=${INSTALL_DIR}/include)
+else()
+  list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_PHREEQC=OFF)
 endif()
 
 # Dynamic configuration arguments for PETSc forwarding

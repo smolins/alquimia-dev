@@ -22,6 +22,16 @@ endif()
 if (NOT CMAKE_C_FLAGS)
   set(CMAKE_C_FLAGS $ENV{CFLAGS})
 endif()
+if (NOT CMAKE_CXX_COMPILER)
+  if (NOT "$ENV{CXX}" STREQUAL "")
+    set(CMAKE_CXX_COMPILER $ENV{CXX})
+  else()
+    set(CMAKE_CXX_COMPILER c++)
+  endif()
+endif()
+if (NOT CMAKE_CXX_FLAGS)
+  set(CMAKE_CXX_FLAGS $ENV{CXXFLAGS})
+endif()
 if (NOT CMAKE_Fortran_COMPILER)
   if (NOT $ENV{FC} STREQUAL "")
     set(CMAKE_Fortran_COMPILER $ENV{FC})
@@ -33,6 +43,7 @@ if (NOT CMAKE_Fortran_FLAGS)
   set(CMAKE_Fortran_FLAGS $ENV{FCFLAGS})
 endif()
 enable_language(C)
+enable_language(CXX)
 enable_language(Fortran)
 
 if (ALQUIMIA_SUPERBUILD)
@@ -52,6 +63,9 @@ option(XSDK_WITH_CRUNCHFLOW "Enables support for the CrunchFlow chemistry engine
 option(XSDK_WITH_ONNX "Enables support for the ONNX Runtime chemistry engine [OFF]." OFF)
 #option(TPL_ONNX_LIBRARIES "List of absolute paths to ONNX Runtime link libraries [].")
 #option(TPL_ONNX_INCLUDE_DIRS "List of absolute paths to ONNX Runtime include directories [].")
+option(XSDK_WITH_PHREEQC "Enables support for the PhreeqcRM chemistry engine [OFF]." OFF)
+#option(TPL_PHREEQC_LIBRARIES "List of absolute paths to PhreeqcRM link libraries [].")
+#option(TPL_PHREEQC_INCLUDE_DIRS "List of absolute paths to PhreeqcRM include directories [].")
 
 # For now, we disable shared libs on Macs.
 if (APPLE)
@@ -63,6 +77,7 @@ if (NOT CMAKE_INSTALL_PREFIX)
 endif()
 
 message(STATUS "C compiler is ${CMAKE_C_COMPILER} (${CMAKE_C_COMPILER_ID})")
+message(STATUS "C++ compiler is ${CMAKE_CXX_COMPILER} (${CMAKE_CXX_COMPILER_ID})")
 message(STATUS "Fortran compiler is ${CMAKE_Fortran_COMPILER} (${CMAKE_Fortran_COMPILER_ID})")
 
 if (BUILD_SHARED_LIBS)
@@ -172,11 +187,11 @@ if (XSDK_WITH_CRUNCHFLOW)
   endforeach()
 
   if (NOT TPL_CRUNCHFLOW_INCLUDE_DIRS)
-    message(FATAL "TPL_CRUNCHFLOW_INCLUDE_DIRS option must be set for CrunchFlow support to be enabled.")
+    message(FATAL_ERROR "TPL_CRUNCHFLOW_INCLUDE_DIRS option must be set for CrunchFlow support to be enabled.")
   endif()
   foreach(dir ${TPL_CRUNCHFLOW_INCLUDE_DIRS})
     if (NOT EXISTS ${dir})
-      message(FATAL "CrunchFlow include directory not found: ${dir}")
+      message(FATAL_ERROR "CrunchFlow include directory not found: ${dir}")
     endif()
   endforeach()
 
@@ -213,6 +228,33 @@ if (XSDK_WITH_ONNX)
   set(ALQUIMIA_HAVE_ONNX 1)
 else()
   set(ALQUIMIA_HAVE_ONNX 0)
+endif()
+
+if (XSDK_WITH_PHREEQC)
+  if (NOT TPL_PHREEQC_LIBRARIES)
+    message(FATAL_ERROR "TPL_PHREEQC_LIBRARIES option must be set for PhreeqcRM support to be enabled.")
+  endif()
+  foreach(lib ${TPL_PHREEQC_LIBRARIES})
+    if (NOT EXISTS ${lib})
+      message(FATAL_ERROR "PhreeqcRM library not found: ${lib}")
+    endif()
+  endforeach()
+
+  if (NOT TPL_PHREEQC_INCLUDE_DIRS)
+    message(FATAL_ERROR "TPL_PHREEQC_INCLUDE_DIRS option must be set for PhreeqcRM support to be enabled.")
+  endif()
+  foreach(dir ${TPL_PHREEQC_INCLUDE_DIRS})
+    if (NOT EXISTS ${dir})
+      message(FATAL_ERROR "PhreeqcRM include directory not found: ${dir}")
+    endif()
+  endforeach()
+
+  message(STATUS "Enabled support for PhreeqcRM chemistry engine.")
+  list(APPEND ALQUIMIA_ENGINES phreeqc)
+  set(ALQUIMIA_HAVE_PHREEQC 1)
+  # Notice: We intentionally DO NOT set ALQUIMIA_NEED_PETSC to 1 here.
+else()
+  set(ALQUIMIA_HAVE_PHREEQC 0)
 endif()
 
 # If we're not building with any engines, there's no point!
@@ -274,12 +316,9 @@ if (ALQUIMIA_NEED_PETSC)
   endif()
 endif()
 
-# Include the binary directory in the header file search path,
-# since it's where we place generated files.
-include_directories("${PROJECT_BINARY_DIR}")
-
-# Source code itself.
-include_directories("${PROJECT_SOURCE_DIR}")
+# Include the binary and source directories first in the header search path
+# so generated/local headers take precedence over an existing install prefix.
+include_directories(BEFORE "${PROJECT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}")
 add_subdirectory(alquimia)
 
 # Unit testing.

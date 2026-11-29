@@ -1,0 +1,51 @@
+# Compact PHREEQC thermodynamic database matching benchmarks/transport/calcite.dat (25 C)
+SOLUTION_MASTER_SPECIES
+H       H+      -1.0  H       1.0079
+H(0)    H2      0.0   H
+H(1)    H+      -1.0  H
+E       e-      0.0   0.0     0.0
+O       H2O     0.0   O       15.9994
+O(0)    O2      0.0   O
+O(-2)   H2O     0.0   0.0
+C       HCO3-   1.0   HCO3    12.0111
+Ca      Ca+2    0.0   Ca      40.0780
+
+SOLUTION_SPECIES
+H+ = H+
+  -gamma 9.0 0.0
+e- = e-
+H2O = H2O
+H2O = OH- + H+
+  -log_k -13.9951
+  -gamma 3.5 0.041
+2H2O = O2 + 4H+ + 4e-
+  -log_k -85.9951
+2H+ + 2e- = H2
+  -log_k -3.15
+HCO3- = HCO3-
+  -gamma 4.0 0.041
+HCO3- = CO3-2 + H+
+  -log_k -10.3288
+  -gamma 4.5 0.041
+HCO3- + H+ = CO2 + H2O
+  -log_k 6.3447
+Ca+2 = Ca+2
+  -gamma 6.0 0.041
+Ca+2 + H2O = CaOH+ + H+
+  -log_k -12.8500
+  -gamma 4.0 0.041
+Ca+2 + HCO3- = CaHCO3+
+  -log_k 1.0467
+  -gamma 4.0 0.041
+Ca+2 + HCO3- = CaCO3 + H+
+  -log_k -7.0017
+
+PHASES
+Calcite
+  CaCO3 + H+ = Ca+2 + HCO3-
+  -log_k 1.8487
+  -vm 36.9340
+CO2(g)
+  CO2 = CO2
+  -log_k -1.468
+END

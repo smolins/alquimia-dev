@@ -1,0 +1,16 @@
+DATABASE tracer-phreeqc.dat
+
+# West boundary condition (1e-3 M Tracer)
+SOLUTION 0
+  temp 25.0
+  units mol/L
+  pH 7.0 charge
+  Tracer 1.0e-3
+
+# Initial domain condition (1e-20 M Tracer)
+SOLUTION 1
+  temp 25.0
+  units mol/L
+  pH 7.0 charge
+  Tracer 1.0e-20
+END

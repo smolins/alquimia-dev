@@ -1,5 +1,8 @@
 include(add_alquimia_unit_test)
 add_alquimia_unit_test(test_alquimia_c_utils_exe test_alquimia_c_utils.c)
+if (ALQUIMIA_HAVE_PHREEQC)
+  add_alquimia_unit_test(test_alquimia_phreeqc_exe test_alquimia_phreeqc.c)
+endif()
 
 if (ALQUIMIA_HAVE_ONNX)
   # test_alquimia_onnx_mapping.c
@@ -35,6 +38,11 @@ if (ALQUIMIA_HAVE_ONNX)
   set_target_properties(test_alquimia_onnx_inference_routing_exe PROPERTIES
     COMPILE_FLAGS
       "-DCMAKE_CURRENT_SOURCE_DIR=\\\"${CMAKE_CURRENT_SOURCE_DIR}\\\"")
+  if (ALQUIMIA_HAVE_PHREEQC)
+    # PhreeqcRM is C++: link with the C++ compiler, which adds its runtime.
+    set_target_properties(test_alquimia_onnx_inference_routing_exe PROPERTIES
+      LINKER_LANGUAGE CXX)
+  endif()
 
   add_test(NAME test_alquimia_onnx_inference_routing
     COMMAND test_alquimia_onnx_inference_routing_exe routing)

@@ -53,6 +53,13 @@ if(ALQUIMIA_HAVE_ONNX)
        onnx_alquimia_config.c)
 endif()
 
+# PhreeqcRM engine.
+if (ALQUIMIA_HAVE_PHREEQC)
+  list(APPEND ALQUIMIA_TPLS ${TPL_PHREEQC_LIBRARIES})
+  list(APPEND ALQUIMIA_INCLUDE_DIRS ${TPL_PHREEQC_INCLUDE_DIRS})
+  list(APPEND ALQUIMIA_SOURCES phreeqc_alquimia_interface.c)
+endif()
+
 if (ALQUIMIA_NEED_PETSC)
   list(APPEND ALQUIMIA_INCLUDE_DIRS ${PETSC_DIR}/include)
   list(APPEND ALQUIMIA_INCLUDE_DIRS ${PETSC_DIR}/include/petsc)
@@ -73,6 +80,10 @@ if (ALQUIMIA_PRIVATE_INCLUDE_DIRS)
   target_include_directories(alquimia PRIVATE ${ALQUIMIA_PRIVATE_INCLUDE_DIRS})
 endif()
 target_link_libraries(alquimia ${ALQUIMIA_TPLS})
+if (ALQUIMIA_HAVE_PHREEQC)
+  # PhreeqcRM is C++: link with the C++ compiler, which adds its runtime.
+  set_target_properties(alquimia PROPERTIES LINKER_LANGUAGE CXX)
+endif()
 
 # Stuff for provenance.
 if (BUILD_SHARED_LIBS)

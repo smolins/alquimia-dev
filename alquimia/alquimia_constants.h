@@ -42,6 +42,7 @@ extern const int kAlquimiaMaxWordLength;
 extern const char* kAlquimiaStringPFloTran;
 extern const char* kAlquimiaStringCrunchFlow;
 extern const char* kAlquimiaStringOnnx;
+extern const char* kAlquimiaStringPhreeqc;
 extern const char* kAlquimiaStringTotalAqueous;
 extern const char* kAlquimiaStringTotalSorbed;
 extern const char* kAlquimiaStringTotalAqueousPlusSorbed;

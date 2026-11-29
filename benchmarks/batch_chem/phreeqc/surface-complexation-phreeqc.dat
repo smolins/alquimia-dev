@@ -1,0 +1,74 @@
+# Compact PHREEQC database matching benchmarks/batch_chem/surface-complexation.dat
+SOLUTION_MASTER_SPECIES
+H       H+      -1.0  H       1.0079
+H(0)    H2      0.0   H
+H(1)    H+      -1.0  H
+E       e-      0.0   0.0     0.0
+O       H2O     0.0   O       15.9994
+O(0)    O2      0.0   O
+O(-2)   H2O     0.0   0.0
+Cl      Cl-     0.0   Cl      35.4527
+Na      Na+     0.0   Na      22.9898
+N       NO3-    0.0   NO3     62.0049
+Zn      Zn+2    0.0   Zn      65.3900
+
+SOLUTION_SPECIES
+H+ = H+
+  -gamma 9.0 0.0
+e- = e-
+H2O = H2O
+H2O = OH- + H+
+  -log_k -13.9951
+  -gamma 3.5 0.041
+2H2O = O2 + 4H+ + 4e-
+  -log_k -85.9951
+2H+ + 2e- = H2
+  -log_k -3.15
+Cl- = Cl-
+  -gamma 3.0 0.041
+Na+ = Na+
+  -gamma 4.0 0.041
+NO3- = NO3-
+  -gamma 3.0 0.041
+Zn+2 = Zn+2
+  -gamma 6.0 0.041
+Zn+2 + H2O = ZnOH+ + H+
+  -log_k -8.9600
+  -gamma 4.0 0.041
+Zn+2 + 2H2O = Zn(OH)2 + 2H+
+  -log_k -17.3282
+Zn+2 + 3H2O = Zn(OH)3- + 3H+
+  -log_k -28.8369
+  -gamma 4.0 0.041
+Zn+2 + 4H2O = Zn(OH)4-2 + 4H+
+  -log_k -41.6052
+  -gamma 4.0 0.041
+
+PHASES
+Halite
+  NaCl = Na+ + Cl-
+  -log_k 1.5855
+  -vm 27.0150
+
+SURFACE_MASTER_SPECIES
+  Feoh_w  Feoh_wOH
+  Feoh_s  Feoh_sOH
+
+SURFACE_SPECIES
+  Feoh_wOH = Feoh_wOH
+    -log_k 0.0
+  Feoh_wOH = Feoh_wO- + H+
+    -log_k -8.82
+  Feoh_wOH + H+ = Feoh_wOH2+
+    -log_k 7.18
+  Feoh_wOH + Zn+2 = Feoh_wOZn+ + H+
+    -log_k -2.32
+  Feoh_sOH = Feoh_sOH
+    -log_k 0.0
+  Feoh_sOH = Feoh_sO- + H+
+    -log_k -8.82
+  Feoh_sOH + H+ = Feoh_sOH2+
+    -log_k 7.18
+  Feoh_sOH + Zn+2 = Feoh_sOZn+ + H+
+    -log_k 0.66
+END
