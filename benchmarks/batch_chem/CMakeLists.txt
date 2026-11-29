@@ -47,11 +47,10 @@ if (ALQUIMIA_HAVE_ONNX)
   add_alquimia_batch_chem_benchmark(ex8_rf_9_dynamic_batch onnx ex8-rf-9-dynamic-batch.cfg)
   add_alquimia_batch_chem_benchmark(ex8_rf_9_1d onnx ex8-rf-9-1d.cfg)
   add_alquimia_batch_chem_benchmark(ex8_rf_9_scalar onnx ex8-rf-9-scalar.cfg)
-  foreach(features 1 2 5 6)
-    add_alquimia_batch_chem_benchmark(lsurf_${features}_dynamic_batch onnx
-      lsurf-${features}-dynamic-batch.cfg
-      lsurf_model_${features}_float_64.json
-      lsurf_model_${features}_float_64.onnx)
-  endforeach()
 
+  # Optional benchmarks from a private submodule (see .gitmodules); skipped
+  # when the submodule is not checked out.
+  if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/onnx/private/CMakeLists.txt)
+    add_subdirectory(onnx/private)
+  endif()
 endif()

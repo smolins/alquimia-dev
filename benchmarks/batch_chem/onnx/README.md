@@ -1,6 +1,6 @@
 # Batch Chemistry ONNX Benchmarks
 
-This directory contains batch chemistry input files that exercise the ONNX chemistry engine with LSURF models and EX8 neural-network and random-forest models. Each case uses `hands_off = true`, the ONNX engine, the `initial` condition from the referenced model config JSON file, verbose gnuplot output, and these shared state/material settings:
+This directory contains batch chemistry input files that exercise the ONNX chemistry engine with EX8 neural-network and random-forest models. Each case uses `hands_off = true`, the ONNX engine, the `initial` condition from the referenced model config JSON file, verbose gnuplot output, and these shared state/material settings:
 
 - `timestep = 864000`
 - `density = 997.16`
@@ -80,29 +80,6 @@ Used by:
 | `Fe++` | `2.9324029589485202e-12` |
 | `O2(aq)` | `0.0002464700291695` |
 
-### LSURF Baseline
-
-Used by:
-
-- `lsurf-1-dynamic-batch.cfg`
-- `lsurf-2-dynamic-batch.cfg`
-- `lsurf-5-dynamic-batch.cfg`
-- `lsurf-6-dynamic-batch.cfg`
-
-These legacy config values remain placeholders for the LSURF inputs while PHREEQC/PhreeqcRM coupling and physical input-unit conversions are deferred. The forest expects log10 values for `uranium_total` and `Site_Density`, and log10 activities for `U_species*`. The ONNX graphs do not transform inputs.
-
-Each LSURF ONNX graph applies `10 ** prediction` to the forest's log10 aqueous uranium prediction. The public `U_Aqueous` output is therefore linear aqueous concentration (mol/L), with the existing output tensor name and float64 type.
-
-| Feature | Baseline value |
-| --- | ---: |
-| `Mineral_source` | `7` |
-| `uranium_total` | `-6.677780705266080` |
-| `Site_Density` | `-4.54327863489071` |
-| `U_species1` | `-25.419000000000000` |
-| `U_species8` | `-22.514000000000000` |
-| `U_species14` | `-37.488999999999997` |
-| `U_species20` | `-20.510000000000002` |
-
 ## Benchmark Cases
 
 All benchmarks output logs to `*.out`.
@@ -122,17 +99,6 @@ All benchmarks output logs to `*.out`.
 | `ex8-rf-9-batch1.cfg` | 9-feature RF fixed-batch | `ex8_rf_9_batch1.json` | 6 |
 | `ex8-rf-9-dynamic-batch.cfg` | 9-feature RF dynamic-batch | `ex8_rf_9_dynamic_batch.json` | 10 |
 | `ex8-rf-9-scalar.cfg` | 9-feature RF scalar inference | `ex8_rf_9_scalar.json` | 50 |
-
-### LSURF Benchmarks
-
-The LSURF config and ONNX model files are optional for CTest benchmarks. If either file for a case is missing at test time, CTest reports that case as `Skipped` and continues without failing the suite. Use `ctest -V -R lsurf` to see which file is missing. Files can be added and tests rerun without reconfiguring. A model that is present but fails to load or run still fails the test. CTest 3.16 or newer is needed to display the skipped status.
-
-| Config | Description | Model | Steps |
-|---|---|---|---|
-| `lsurf-1-dynamic-batch.cfg` | 1-feature RF inference | `lsurf_model_1_float_64.json` | 50 |
-| `lsurf-2-dynamic-batch.cfg` | 2-feature RF inference | `lsurf_model_2_float_64.json` | 50 |
-| `lsurf-5-dynamic-batch.cfg` | 5-feature RF inference | `lsurf_model_5_float_64.json` | 50 |
-| `lsurf-6-dynamic-batch.cfg` | 6-feature RF inference | `lsurf_model_6_float_64.json` | 50 |
 
 ## EX8 ONNX Models & JSON Manifests
 
