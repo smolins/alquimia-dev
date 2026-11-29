@@ -1,0 +1,5 @@
+[submodule "benchmarks/batch_chem/onnx/private"]
+	path = benchmarks/batch_chem/onnx/private
+	url = https://github.com/smolins/alquimia-private.git
+	branch = main
+	update = none
