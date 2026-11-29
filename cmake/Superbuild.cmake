@@ -205,6 +205,42 @@ else()
   list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_CRUNCHFLOW=OFF)
 endif()
 
+# PhreeqcRM
+if (XSDK_WITH_PHREEQC)
+  ExternalProject_Add(phreeqcrm
+      GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqcrm.git
+      GIT_TAG v3.9.0
+      PREFIX ${CMAKE_BINARY_DIR}/external/phreeqcrm
+      CMAKE_ARGS
+          ${COMMON_CMAKE_ARGS}
+          -DBUILD_SHARED_LIBS=OFF
+          -DPHREEQCRM_BUILD_MPI=OFF
+          -DPHREEQCRM_DISABLE_OPENMP=ON
+          -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+          -DCMAKE_INSTALL_LIBDIR=lib
+  )
+  if (ALQUIMIA_BUILD_STANDALONE_ENGINES)
+    ExternalProject_Add(phreeqc_standalone
+        GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqc3.git
+        GIT_TAG v3.9.0
+        PREFIX ${CMAKE_BINARY_DIR}/external/phreeqc_standalone
+        CMAKE_ARGS
+            ${COMMON_CMAKE_ARGS}
+            -DBUILD_TESTING=OFF
+        INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory ${INSTALL_DIR}/bin
+                COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/phreeqc ${INSTALL_DIR}/bin/phreeqc
+    )
+  endif()
+
+  list(APPEND ALQUIMIA_DEPS phreeqcrm)
+  list(APPEND ALQUIMIA_EXTRA_ARGS 
+       -DXSDK_WITH_PHREEQC=ON
+       -DTPL_PHREEQC_LIBRARIES=${INSTALL_DIR}/lib/libPhreeqcRM.a
+       -DTPL_PHREEQC_INCLUDE_DIRS=${INSTALL_DIR}/include)
+else()
+  list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_PHREEQC=OFF)
+endif()
+
 # ==============================================================================
 # ONNX Runtime Chemistry Engine Integration
 # ==============================================================================
@@ -353,42 +389,6 @@ if (XSDK_WITH_ONNX)
 else()
   # Gracefully report ONNX exclusion to the inner build system
   list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_ONNX=OFF)
-endif()
-
-# PhreeqcRM
-if (XSDK_WITH_PHREEQC)
-  ExternalProject_Add(phreeqcrm
-      GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqcrm.git
-      GIT_TAG v3.9.0
-      PREFIX ${CMAKE_BINARY_DIR}/external/phreeqcrm
-      CMAKE_ARGS
-          ${COMMON_CMAKE_ARGS}
-          -DBUILD_SHARED_LIBS=OFF
-          -DPHREEQCRM_BUILD_MPI=OFF
-          -DPHREEQCRM_DISABLE_OPENMP=ON
-          -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-          -DCMAKE_INSTALL_LIBDIR=lib
-  )
-  if (ALQUIMIA_BUILD_STANDALONE_ENGINES)
-    ExternalProject_Add(phreeqc_standalone
-        GIT_REPOSITORY https://github.com/phreeqc-dev/phreeqc3.git
-        GIT_TAG v3.9.0
-        PREFIX ${CMAKE_BINARY_DIR}/external/phreeqc_standalone
-        CMAKE_ARGS
-            ${COMMON_CMAKE_ARGS}
-            -DBUILD_TESTING=OFF
-        INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory ${INSTALL_DIR}/bin
-                COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/phreeqc ${INSTALL_DIR}/bin/phreeqc
-    )
-  endif()
-
-  list(APPEND ALQUIMIA_DEPS phreeqcrm)
-  list(APPEND ALQUIMIA_EXTRA_ARGS 
-       -DXSDK_WITH_PHREEQC=ON
-       -DTPL_PHREEQC_LIBRARIES=${INSTALL_DIR}/lib/libPhreeqcRM.a
-       -DTPL_PHREEQC_INCLUDE_DIRS=${INSTALL_DIR}/include)
-else()
-  list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_PHREEQC=OFF)
 endif()
 
 # Dynamic configuration arguments for PETSc forwarding
