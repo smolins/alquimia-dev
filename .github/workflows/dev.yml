@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: package-install
         run: |
@@ -28,7 +28,7 @@ jobs:
 
       - name: cache-petsc
         id: cache-petsc
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/petsc
           key: manual-petsc-v3.20.0-ubuntu-22.04-debug
@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: package-install
         run: |
@@ -102,7 +102,7 @@ jobs:
 
       - name: cache-petsc
         id: cache-petsc
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ github.workspace }}/build/petsc-install-cache
           key: superbuild-petsc-v3.20.0-ubuntu-22.04-debug-v2
@@ -155,7 +155,7 @@ jobs:
     runs-on: macos-14
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: package-install
         run: |
@@ -163,7 +163,7 @@ jobs:
 
       - name: cache-petsc
         id: cache-petsc
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ github.workspace }}/build/petsc-install-cache
           key: superbuild-petsc-v3.20.0-macos-14-arm64-debug-v2
