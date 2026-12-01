@@ -232,10 +232,17 @@ if (XSDK_WITH_PHREEQC)
     )
   endif()
 
+  # PhreeqcRM appends the debug postfix "d" to its library in Debug builds.
+  if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(PHREEQCRM_LIB_NAME libPhreeqcRMd.a)
+  else()
+    set(PHREEQCRM_LIB_NAME libPhreeqcRM.a)
+  endif()
+
   list(APPEND ALQUIMIA_DEPS phreeqcrm)
-  list(APPEND ALQUIMIA_EXTRA_ARGS 
+  list(APPEND ALQUIMIA_EXTRA_ARGS
        -DXSDK_WITH_PHREEQC=ON
-       -DTPL_PHREEQC_LIBRARIES=${INSTALL_DIR}/lib/libPhreeqcRM.a
+       -DTPL_PHREEQC_LIBRARIES=${INSTALL_DIR}/lib/${PHREEQCRM_LIB_NAME}
        -DTPL_PHREEQC_INCLUDE_DIRS=${INSTALL_DIR}/include)
 else()
   list(APPEND ALQUIMIA_EXTRA_ARGS -DXSDK_WITH_PHREEQC=OFF)
