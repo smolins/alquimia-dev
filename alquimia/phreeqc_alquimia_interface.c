@@ -46,6 +46,7 @@ typedef struct {
   char** primary_names;          /* [num_primary] */
   int* primary_species_idx;      /* [num_primary] -> RM species index, or -1 */
   int* secondary_species_idx;    /* [num_aqueous_complexes] -> RM species index */
+  char** aqueous_complex_names;  /* [num_aqueous_complexes] RM species names */
 
   char** mineral_names;          /* [num_minerals] (EQUILIBRIUM_PHASES + mineral KINETICS) */
   bool* mineral_is_kinetic;      /* [num_minerals] true = KINETICS, false = EQUILIBRIUM_PHASES */
@@ -153,6 +154,7 @@ static void FreePhreeqcEngineState(PhreeqcRMEngineState* engine) {
   FreeStringArray(&engine->primary_names, engine->num_primary);
   free(engine->primary_species_idx);
   free(engine->secondary_species_idx);
+  FreeStringArray(&engine->aqueous_complex_names, engine->num_aqueous_complexes);
   FreeStringArray(&engine->mineral_names, engine->num_minerals);
   free(engine->mineral_is_kinetic);
   FreeStringArray(&engine->aqueous_kinetic_names, engine->num_aqueous_kinetics);
@@ -1510,7 +1512,8 @@ void phreeqc_alquimia_setup(const char* input_filename,
     engine->num_aqueous_complexes = sec_count;
     if (sec_count > 0) {
       engine->secondary_species_idx = (int*)malloc((size_t)sec_count * sizeof(int));
-      if (engine->secondary_species_idx == NULL) {
+      engine->aqueous_complex_names = (char**)calloc((size_t)sec_count, sizeof(char*));
+      if (engine->secondary_species_idx == NULL || engine->aqueous_complex_names == NULL) {
         FreeStringArray(&all_sp_names, engine->total_species);
         free(claimed);
         AbortSetup(engine, status, kOutOfMemory);
@@ -1519,7 +1522,11 @@ void phreeqc_alquimia_setup(const char* input_filename,
       int pos = 0;
       for (int i = 0; i < engine->total_species; ++i) {
         if (!claimed[i]) {
-          engine->secondary_species_idx[pos++] = i;
+          engine->secondary_species_idx[pos] = i;
+          /* Take ownership of the name; it is not freed with all_sp_names. */
+          engine->aqueous_complex_names[pos] = all_sp_names[i];
+          all_sp_names[i] = NULL;
+          ++pos;
         }
       }
     }
@@ -2143,6 +2150,14 @@ void phreeqc_alquimia_getproblemmetadata(void* pft_engine_state,
     for (int i = 0; i < engine->num_gases && i < meta_data->gas_names.size; ++i) {
       if (meta_data->gas_names.data[i]) free(meta_data->gas_names.data[i]);
       meta_data->gas_names.data[i] = AlquimiaStringDup(engine->gas_names[i]);
+    }
+  }
+
+  if (meta_data->aqueous_complex_names.data != NULL) {
+    for (int i = 0; i < engine->num_aqueous_complexes &&
+                    i < meta_data->aqueous_complex_names.size; ++i) {
+      if (meta_data->aqueous_complex_names.data[i]) free(meta_data->aqueous_complex_names.data[i]);
+      meta_data->aqueous_complex_names.data[i] = AlquimiaStringDup(engine->aqueous_complex_names[i]);
     }
   }
 

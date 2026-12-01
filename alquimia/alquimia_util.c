@@ -132,6 +132,7 @@ void CopyAlquimiaProblemMetaData(const AlquimiaProblemMetaData* const source,
   CopyAlquimiaVectorString(&source->isotherm_species_names, &destination->isotherm_species_names);
   CopyAlquimiaVectorString(&source->aqueous_kinetic_names, &destination->aqueous_kinetic_names);
   CopyAlquimiaVectorString(&source->gas_names, &destination->gas_names);
+  CopyAlquimiaVectorString(&source->aqueous_complex_names, &destination->aqueous_complex_names);
 }
 
 void CopyAlquimiaProperties(const AlquimiaProperties* const source, 
@@ -428,6 +429,7 @@ void PrintAlquimiaProblemMetaData(const AlquimiaProblemMetaData* const meta_data
   PrintAlquimiaVectorString("isotherm species names", &(meta_data->isotherm_species_names), file);
   PrintAlquimiaVectorString("aqueous kinetic names", &(meta_data->aqueous_kinetic_names), file);
   PrintAlquimiaVectorString("gas names", &(meta_data->gas_names), file);
+  PrintAlquimiaVectorString("aqueous complex names", &(meta_data->aqueous_complex_names), file);
 }  /* end PrintAlquimiaProblemMetaData() */
 
 void PrintAlquimiaProperties(const AlquimiaProperties* const mat_prop, FILE* file) {

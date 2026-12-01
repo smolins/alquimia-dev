@@ -309,6 +309,12 @@ receive data.
 +------------------------+----------------------+--------------------------------------------+
 | aqueous_kinetic_names  | vector<string, N_k>  | names of the kinetic aqueous reactions     |
 +------------------------+----------------------+--------------------------------------------+
+| gas_names              | vector<string, N_g>  | names of the gases                         |
++------------------------+----------------------+--------------------------------------------+
+| aqueous_complex_names  | vector<string, N_s>  | names of the secondary aqueous complexes,  |
+|                        |                      | in the order of the secondary vectors in   |
+|                        |                      | the auxiliary output data                  |
++------------------------+----------------------+--------------------------------------------+
 
 The positivity array is the same size as primary_names, and its ith entry 
 contains 1 if the ith primary species must be positive, 0 if it has no 

@@ -271,6 +271,9 @@ void AllocateAlquimiaProblemMetaData(const AlquimiaSizes* const sizes,
   AllocateAlquimiaVectorString(sizes->num_gases,
                                &(meta_data->gas_names));
 
+  AllocateAlquimiaVectorString(sizes->num_aqueous_complexes,
+                               &(meta_data->aqueous_complex_names));
+
 }  /* end AllocateAlquimiaProblemMetaData() */
 
 void FreeAlquimiaProblemMetaData(AlquimiaProblemMetaData* meta_data) {
@@ -284,6 +287,7 @@ void FreeAlquimiaProblemMetaData(AlquimiaProblemMetaData* meta_data) {
     FreeAlquimiaVectorString(&(meta_data->isotherm_species_names));
     FreeAlquimiaVectorString(&(meta_data->aqueous_kinetic_names));
     FreeAlquimiaVectorString(&(meta_data->gas_names));
+    FreeAlquimiaVectorString(&(meta_data->aqueous_complex_names));
   }
 }  /* end FreeAlquimiaProblemMetaData() */
 

@@ -134,6 +134,7 @@ extern "C" {
     AlquimiaVectorString isotherm_species_names;
     AlquimiaVectorString aqueous_kinetic_names;
     AlquimiaVectorString gas_names;
+    AlquimiaVectorString aqueous_complex_names;
   } AlquimiaProblemMetaData;
   
   typedef struct {

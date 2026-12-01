@@ -1271,6 +1271,31 @@ subroutine GetProblemMetaData(cf_engine_state, meta_data, status)
             name, kAlquimiaMaxStringLength)
   end do
 
+  !
+  ! copy aqueous complex names, in the order of the secondary vectors
+  ! in GetAuxiliaryOutput
+  !
+  if (meta_data%aqueous_complex_names%size /= engine_state%nspec) then
+     write (*, '(a, i3, a, i3, a)') "meta_data%aqueous_complex_names%size (", &
+          meta_data%aqueous_complex_names%size, ") != crunchflow%nspec(", &
+          engine_state%nspec, ")"
+  end if
+  list_size = meta_data%aqueous_complex_names%size
+  if (engine_state%nspec < list_size) then
+     list_size = engine_state%nspec
+  end if
+
+  ! ulab(ncomp+1:ncomp+nspec) : names of the secondary aqueous complexes
+
+  if (list_size > 0) then
+     call c_f_pointer(meta_data%aqueous_complex_names%data, name_list, (/list_size/))
+     do i = 1, list_size
+        call c_f_pointer(name_list(i), name)
+        call f_c_string_chars(trim(ulab(engine_state%ncomp + i)), &
+             name, kAlquimiaMaxStringLength)
+     end do
+  end if
+
   status%error = 0
 end subroutine GetProblemMetaData
 

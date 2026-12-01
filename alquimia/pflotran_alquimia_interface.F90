@@ -945,6 +945,29 @@ subroutine GetProblemMetaData(pft_engine_state, meta_data, status)
    enddo
 
   !
+  ! aqueous complex names, in the order of sec_molal / sec_act_coef
+  !
+  if (meta_data%aqueous_complex_names%size /= engine_state%reaction%neqcplx) then
+     write (*, '(a, i3, a, i3, a)') "meta_data%aqueous_complex_names%size (", &
+          meta_data%aqueous_complex_names%size, ") != pflotran%reaction%neqcplx(", &
+          engine_state%reaction%neqcplx, ")"
+  end if
+  list_size = meta_data%aqueous_complex_names%size
+  if (engine_state%reaction%neqcplx < list_size) then
+     list_size = engine_state%reaction%neqcplx
+  end if
+  if (list_size > 0) then
+     pflotran_names => engine_state%reaction%secondary_species_names
+     call c_f_pointer(meta_data%aqueous_complex_names%data, name_list, &
+          (/list_size/))
+     do i = 1, list_size
+        call c_f_pointer(name_list(i), name)
+        call f_c_string_chars(trim(pflotran_names(i)), &
+             name, kAlquimiaMaxStringLength)
+     end do
+  end if
+
+  !
   ! copy gas indices and names
   !
   ! coming soon

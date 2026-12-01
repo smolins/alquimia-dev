@@ -1407,6 +1407,93 @@ static void test_RestartUnsupportedIsAnError(void) {
   FreeAlquimiaEngineStatus(&status);
 }
 
+/* log10 activity of entry i of a free-ion/activity-coefficient vector pair */
+static double Log10Activity(const AlquimiaVectorDouble* molality,
+                            const AlquimiaVectorDouble* gamma, int i) {
+  return log10(molality->data[i] * gamma->data[i]);
+}
+
+/* 11. Aqueous complex names: one per secondary species, primaries excluded, and in
+ * the same order as the secondary vectors of the auxiliary output. The order is
+ * checked through mass action: log a(complex) from the names must match the
+ * database log K written in terms of the primary species and pH. */
+static void test_AqueousComplexNames(void) {
+  printf("  Running test_AqueousComplexNames...\n");
+  ALQUIMIA_ASSERT(WriteTextFile("ut_phreeqc_db.dat", kTestDatabase));
+  const char* pqi =
+      "DATABASE ut_phreeqc_db.dat\n"
+      "SOLUTION 1\n"
+      "  units mol/L\n"
+      "  pH 7.5\n"
+      "  Ca 1.0e-3\n"
+      "  C  2.0e-3\n"
+      "  Na 1.0e-3\n"
+      "  Cl 1.0e-3 charge\n"
+      "END\n";
+  ALQUIMIA_ASSERT(WriteTextFile("ut_complex_names.pqi", pqi));
+  AlquimiaEngineStatus status;
+  AllocateAlquimiaEngineStatus(&status);
+  TestCell a;
+  OpenTestCell("ut_complex_names.pqi", &a, &status);
+
+  AlquimiaProblemMetaData meta;
+  AllocateAlquimiaProblemMetaData(&a.sizes, &meta);
+  a.chem.GetProblemMetaData(&a.engine_state, &meta, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+
+  /* One name per secondary species; primary species are not listed */
+  ALQUIMIA_ASSERT(a.sizes.num_aqueous_complexes > 0);
+  ALQUIMIA_ASSERT(meta.aqueous_complex_names.size == a.sizes.num_aqueous_complexes);
+  for (int i = 0; i < meta.aqueous_complex_names.size; ++i) {
+    ALQUIMIA_ASSERT(meta.aqueous_complex_names.data[i] != NULL &&
+                    meta.aqueous_complex_names.data[i][0] != '\0');
+  }
+  const char* expected[] = {"OH-", "HCO3-", "CO2", "CaOH+", "CaHCO3+", "CaCO3"};
+  for (size_t k = 0; k < sizeof(expected) / sizeof(expected[0]); ++k) {
+    ALQUIMIA_ASSERT(FindMetadataIndex(&meta.aqueous_complex_names, expected[k]) >= 0);
+  }
+  ALQUIMIA_ASSERT(FindMetadataIndex(&meta.aqueous_complex_names, "Ca+2") < 0);
+  ALQUIMIA_ASSERT(FindMetadataIndex(&meta.aqueous_complex_names, "CO3-2") < 0);
+
+  ProcessTestCondition(&a, "1", &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  StepTestCell(&a, 0.0, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  AlquimiaAuxiliaryOutputData out;
+  AllocateAlquimiaAuxiliaryOutputData(&a.sizes, &out);
+  a.chem.GetAuxiliaryOutput(&a.engine_state, &a.props, &a.state, &a.aux_data, &out, &status);
+  ALQUIMIA_ASSERT(status.error == kAlquimiaNoError);
+  ALQUIMIA_ASSERT(out.secondary_free_ion_concentration.size == meta.aqueous_complex_names.size);
+
+  /* Primary species: component C is carried by CO3-2, Ca by Ca+2 */
+  int idx_c = FindMetadataIndex(&meta.primary_names, "C");
+  int idx_ca = FindMetadataIndex(&meta.primary_names, "Ca");
+  ALQUIMIA_ASSERT(idx_c >= 0 && idx_ca >= 0);
+  double la_co3 = Log10Activity(&out.primary_free_ion_concentration,
+                                &out.primary_activity_coeff, idx_c);
+  double la_ca = Log10Activity(&out.primary_free_ion_concentration,
+                               &out.primary_activity_coeff, idx_ca);
+  double la_h = -out.pH;
+
+  /* CO3-2 + H+ = HCO3-        log K 10.3288
+   * Ca+2 + CO3-2 + H+ = CaHCO3+  log K 11.3755 */
+  int idx_hco3 = FindMetadataIndex(&meta.aqueous_complex_names, "HCO3-");
+  int idx_cahco3 = FindMetadataIndex(&meta.aqueous_complex_names, "CaHCO3+");
+  double la_hco3 = Log10Activity(&out.secondary_free_ion_concentration,
+                                 &out.secondary_activity_coeff, idx_hco3);
+  double la_cahco3 = Log10Activity(&out.secondary_free_ion_concentration,
+                                   &out.secondary_activity_coeff, idx_cahco3);
+  double err_hco3 = fabs(la_hco3 - (la_co3 + la_h + 10.3288));
+  double err_cahco3 = fabs(la_cahco3 - (la_ca + la_co3 + la_h + 11.3755));
+  printf("    mass action residuals: HCO3- %.1e CaHCO3+ %.1e\n", err_hco3, err_cahco3);
+  ALQUIMIA_ASSERT(err_hco3 < 1.0e-6 && err_cahco3 < 1.0e-6);
+
+  FreeAlquimiaAuxiliaryOutputData(&out);
+  FreeAlquimiaProblemMetaData(&meta);
+  CloseTestCell(&a);
+  FreeAlquimiaEngineStatus(&status);
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1424,6 +1511,7 @@ int main(int argc, char** argv) {
   test_RestartFromHostData();
   test_HostMineralVolumeFractionIsUsed();
   test_RestartUnsupportedIsAnError();
+  test_AqueousComplexNames();
   printf("All PhreeqcRM interface tests passed.\n");
   return EXIT_SUCCESS;
 }

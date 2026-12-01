@@ -165,6 +165,7 @@ module AlquimiaContainers_module
      type (AlquimiaVectorString) :: isotherm_species_names
      type (AlquimiaVectorString) :: aqueous_kinetic_names
      type (AlquimiaVectorString) :: gas_names
+     type (AlquimiaVectorString) :: aqueous_complex_names
   end type AlquimiaProblemMetaData
 
   type, public, bind(c) :: AlquimiaAuxiliaryOutputData
