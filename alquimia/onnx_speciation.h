@@ -56,6 +56,21 @@ bool OnnxSpeciationProcessCondition(
     AlquimiaAuxiliaryData *aux_data,
     AlquimiaEngineStatus *status);
 
+/* Speciates the totals the caller has put in speciation->state.total_mobile
+** [mol/L water]: copies the host scalars, zeroes the engine's sorbed totals,
+** runs the engine's reaction step (aqueous equilibrium only) for the cell
+** natural_id with the host's aux_data, and reads its auxiliary output into
+** speciation->aux_output. The engine's state is scratch: nothing is copied
+** back to the host state. */
+bool OnnxSpeciationStep(
+    OnnxSpeciation *speciation,
+    double delta_t,
+    AlquimiaProperties *host_properties,
+    const AlquimiaState *host_state,
+    AlquimiaAuxiliaryData *aux_data,
+    int natural_id,
+    AlquimiaEngineStatus *status);
+
 /* Index of a primary species name, or -1. */
 int OnnxSpeciationFindPrimary(
     const OnnxSpeciation *speciation,

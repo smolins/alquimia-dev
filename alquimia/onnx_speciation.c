@@ -180,6 +180,40 @@ bool OnnxSpeciationProcessCondition(
   return true;
 }
 
+bool OnnxSpeciationStep(
+    OnnxSpeciation *speciation,
+    double delta_t,
+    AlquimiaProperties *host_properties,
+    const AlquimiaState *host_state,
+    AlquimiaAuxiliaryData *aux_data,
+    int natural_id,
+    AlquimiaEngineStatus *status)
+{
+  int i;
+  CopyHostScalars(speciation, host_properties, host_state);
+  for (i = 0; i < speciation->state.total_immobile.size; ++i)
+  {
+    speciation->state.total_immobile.data[i] = 0.0;
+  }
+  speciation->interface.ReactionStepOperatorSplit(
+      &speciation->engine_state, delta_t, &speciation->properties,
+      &speciation->state, aux_data, natural_id, status);
+  if (status->error != kAlquimiaNoError)
+  {
+    PrefixMessage(speciation, "speciation failed", status);
+    return false;
+  }
+  speciation->interface.GetAuxiliaryOutput(
+      &speciation->engine_state, &speciation->properties, &speciation->state,
+      aux_data, &speciation->aux_output, status);
+  if (status->error != kAlquimiaNoError)
+  {
+    PrefixMessage(speciation, "auxiliary output failed", status);
+    return false;
+  }
+  return true;
+}
+
 /* Index of name in a metadata name vector, or -1. */
 static int FindName(const AlquimiaVectorString *names, const char *name)
 {

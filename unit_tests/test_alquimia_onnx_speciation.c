@@ -18,8 +18,9 @@
 **    Ca-Na-Cl-carbonate database and aqueous-only and non-aqueous inputs.
 **  * JSON is written with single quotes (converted before parsing); the
 **    first %s is the model path, the second the speciation input path.
-**  * S01-S05 cover setup, metadata, condition forwarding, the not-yet-
-**    implemented reaction step, and setup errors.
+**  * S01-S02, S04-S05 cover setup, metadata, condition forwarding and setup
+**    errors. S03, S06, S07 cover the reaction step: the features are compared
+**    with a separate, plain PhreeqcRM engine speciating the same totals.
 **
 ** ****************************************************************************
 */
@@ -267,18 +268,252 @@ static void TestS02ConditionForwarding(void)
   End(&run);
 }
 
-/* The reaction step with speciation is the next stage. */
-static void TestS03StepNotYetImplemented(void)
+/* ---------- reference: plain PhreeqcRM on the same totals ---------- */
+
+typedef struct
+{
+  double pH;
+  double activity;  /* molality * gamma of the requested species */
+} Reference;
+
+/* Speciates the given primary totals [mol/L] with a separate PhreeqcRM
+** engine (same input and condition), and returns pH and the activity of a
+** species: a primary name, or an aqueous complex name. */
+static bool ReferenceSpeciation(const char *condition_name,
+                                const AlquimiaVectorDouble *totals,
+                                const char *species, Reference *ref)
+{
+  AlquimiaInterface chem;
+  AlquimiaEngineStatus status;
+  AlquimiaSizes sizes = {0};
+  AlquimiaEngineFunctionality functionality;
+  AlquimiaState state;
+  AlquimiaProperties properties;
+  AlquimiaAuxiliaryData aux_data;
+  AlquimiaAuxiliaryOutputData aux_out;
+  AlquimiaProblemMetaData meta;
+  AlquimiaGeochemicalCondition condition;
+  void *engine = NULL;
+  bool ok = false;
+  int i;
+
+  AllocateAlquimiaEngineStatus(&status);
+  CreateAlquimiaInterface("phreeqc", &chem, &status);
+  chem.Setup(SPECIATION_DIR "aqueous.pqi", true, &engine, &sizes,
+             &functionality, &status);
+  if (status.error != kAlquimiaNoError)
+  {
+    fprintf(stderr, "  reference setup: %s\n", status.message);
+    FreeAlquimiaEngineStatus(&status);
+    return false;
+  }
+  AllocateAlquimiaState(&sizes, &state);
+  AllocateAlquimiaProperties(&sizes, &properties);
+  AllocateAlquimiaAuxiliaryData(&sizes, &aux_data);
+  AllocateAlquimiaAuxiliaryOutputData(&sizes, &aux_out);
+  AllocateAlquimiaProblemMetaData(&sizes, &meta);
+  state.porosity = 0.25;
+  state.temperature = 25.0;
+  state.aqueous_pressure = 101325.0;
+  state.water_density = 997.16;
+  properties.volume = 1.0;
+  properties.saturation = 1.0;
+  chem.GetProblemMetaData(&engine, &meta, &status);
+  memset(&condition, 0, sizeof(condition));
+  condition.name = (char *)condition_name;
+  chem.ProcessCondition(&engine, &condition, &properties, &state, &aux_data,
+                        &status);
+  for (i = 0; i < sizes.num_primary; ++i)
+  {
+    state.total_mobile.data[i] = totals->data[i];
+  }
+  chem.ReactionStepOperatorSplit(&engine, 1.0, &properties, &state, &aux_data,
+                                 0, &status);
+  chem.GetAuxiliaryOutput(&engine, &properties, &state, &aux_data, &aux_out,
+                          &status);
+  if (status.error == kAlquimiaNoError)
+  {
+    int k = FindName(&meta.primary_names, species);
+    ref->pH = aux_out.pH;
+    if (k >= 0)
+    {
+      ref->activity = aux_out.primary_free_ion_concentration.data[k] *
+                      aux_out.primary_activity_coeff.data[k];
+      ok = true;
+    }
+    else if ((k = FindName(&meta.aqueous_complex_names, species)) >= 0)
+    {
+      ref->activity = aux_out.secondary_free_ion_concentration.data[k] *
+                      aux_out.secondary_activity_coeff.data[k];
+      ok = true;
+    }
+  }
+  else
+  {
+    fprintf(stderr, "  reference: %s\n", status.message);
+  }
+  chem.Shutdown(&engine, &status);
+  FreeAlquimiaState(&state);
+  FreeAlquimiaProperties(&properties);
+  FreeAlquimiaAuxiliaryData(&aux_data);
+  FreeAlquimiaAuxiliaryOutputData(&aux_out);
+  FreeAlquimiaProblemMetaData(&meta);
+  FreeAlquimiaEngineStatus(&status);
+  return ok;
+}
+
+static bool Step(Run *run)
+{
+  run->interface.ReactionStepOperatorSplit(&run->engine, 1.0, &run->properties,
+                                           &run->state, &run->aux_data, 0,
+                                           &run->status);
+  return run->status.error == kAlquimiaNoError;
+}
+
+static bool Close(double a, double b, double rtol)
+{
+  return fabs(a - b) <= rtol * fmax(fabs(a), fabs(b));
+}
+
+/* A toy sorption model: aqueous Ca = activity of the free Ca ion, computed
+** with all Ca back in solution; the rest of the Ca inventory sorbs. */
+static const char *kCaActivityModel =
+    "{'schema_version':2,'model':'%s',"
+    "'speciation':{'engine':'phreeqc','input_file':'%s',"
+    "'speciate':'%s'},"
+    "'inputs':[{'tensor':'input','tensor_element_index':0,"
+    "'feature':'Ca_activity','source':'speciation','species':'Ca',"
+    "'quantity':'activity'}],"
+    "'outputs':[{'tensor':'output','tensor_element_index':0,"
+    "'feature':'Ca_aq','alquimia_state':'total_mobile','component':'Ca',"
+    "'conserve':'total_inventory'}]}";
+
+/* Fills the speciate mode into kCaActivityModel (one %s left for paths). */
+static void CaModel(char *json, size_t size, const char *speciate)
+{
+  snprintf(json, size, kCaActivityModel, "%s", "%s", speciate);
+}
+
+/* speciate total_inventory: the feature equals PhreeqcRM's activity for the
+** cell's whole inventory, mass is conserved, and steps repeat exactly. */
+static void TestS03StepTotalInventory(void)
 {
   Run run;
-  printf("S03 reaction step not implemented yet\n");
-  REQUIRE_RUN(Start(&run, kActivityConfig, "add_two_inputs.onnx",
-                    "aqueous.pqi"));
+  char json[2048];
+  Reference ref;
+  AlquimiaVectorDouble totals;
+  double water_volume = 1000.0 * 0.25;
+  double inventory;
+  double first_mobile = 0.0;
+  int i_ca;
+  int i;
+  int step;
+  printf("S03 step with speciate total_inventory\n");
+  CaModel(json, sizeof(json), "total_inventory");
+  REQUIRE_RUN(Start(&run, json, "identity_double.onnx", "aqueous.pqi"));
   REQUIRE_RUN(Condition(&run, "initial_1"));
-  run.interface.ReactionStepOperatorSplit(&run.engine, 1.0, &run.properties,
-                                          &run.state, &run.aux_data, 0,
-                                          &run.status);
-  CHECK(run.status.error == kAlquimiaErrorUnsupportedFunctionality);
+  i_ca = FindName(&run.meta_data.primary_names, "Ca");
+  /* Start with half of the Ca sorbed, so the inventory differs from the
+  ** dissolved total. */
+  run.state.total_immobile.data[i_ca] =
+      0.5 * water_volume * run.state.total_mobile.data[i_ca];
+  inventory = water_volume * run.state.total_mobile.data[i_ca] +
+              run.state.total_immobile.data[i_ca];
+
+  /* Reference: PhreeqcRM with Ca = inventory / Vw, the others as they are. */
+  AllocateAlquimiaVectorDouble(run.sizes.num_primary, &totals);
+  for (i = 0; i < run.sizes.num_primary; ++i)
+  {
+    totals.data[i] = run.state.total_mobile.data[i];
+  }
+  totals.data[i_ca] = inventory / water_volume;
+  REQUIRE_RUN(ReferenceSpeciation("initial_1", &totals, "Ca", &ref));
+
+  for (step = 0; step < 3; ++step)
+  {
+    REQUIRE_RUN(Step(&run));
+    if (step == 0)
+    {
+      first_mobile = run.state.total_mobile.data[i_ca];
+      CHECK(Close(first_mobile, ref.activity, 1e-10));
+      CHECK(first_mobile < inventory / water_volume);
+    }
+    /* Equal to round-off: T/Vw is recomputed from the new split, and
+    ** PhreeqcRM starts from the cell's previous solution (2e-14 seen). */
+    CHECK(Close(run.state.total_mobile.data[i_ca], first_mobile, 1e-12));
+    CHECK(Close(water_volume * run.state.total_mobile.data[i_ca] +
+                    run.state.total_immobile.data[i_ca],
+                inventory, 1e-13));
+  }
+  FreeAlquimiaVectorDouble(&totals);
+  End(&run);
+}
+
+/* speciate mobile: each step speciates only the dissolved Ca, so with this
+** toy model the aqueous Ca keeps decreasing; step 2 equals PhreeqcRM's
+** activity for the dissolved Ca left after step 1. */
+static void TestS06StepMobile(void)
+{
+  Run run;
+  char json[2048];
+  Reference ref;
+  AlquimiaVectorDouble totals;
+  double water_volume = 1000.0 * 0.25;
+  double inventory;
+  double after_first;
+  int i_ca;
+  int i;
+  printf("S06 step with speciate mobile\n");
+  CaModel(json, sizeof(json), "mobile");
+  REQUIRE_RUN(Start(&run, json, "identity_double.onnx", "aqueous.pqi"));
+  REQUIRE_RUN(Condition(&run, "initial_1"));
+  i_ca = FindName(&run.meta_data.primary_names, "Ca");
+  inventory = water_volume * run.state.total_mobile.data[i_ca];
+  REQUIRE_RUN(Step(&run));
+  after_first = run.state.total_mobile.data[i_ca];
+
+  AllocateAlquimiaVectorDouble(run.sizes.num_primary, &totals);
+  for (i = 0; i < run.sizes.num_primary; ++i)
+  {
+    totals.data[i] = run.state.total_mobile.data[i];
+  }
+  REQUIRE_RUN(ReferenceSpeciation("initial_1", &totals, "Ca", &ref));
+  REQUIRE_RUN(Step(&run));
+  CHECK(Close(run.state.total_mobile.data[i_ca], ref.activity, 1e-10));
+  CHECK(run.state.total_mobile.data[i_ca] < after_first);
+  CHECK(Close(water_volume * run.state.total_mobile.data[i_ca] +
+                  run.state.total_immobile.data[i_ca],
+              inventory, 1e-13));
+  FreeAlquimiaVectorDouble(&totals);
+  End(&run);
+}
+
+/* pH and the log10 activity of an aqueous complex as features. The model
+** sums them into a site density (no conservation involved). */
+static void TestS07ComplexAndPH(void)
+{
+  Run run;
+  Reference ref;
+  const char *config =
+      "{'schema_version':2,'model':'%s',"
+      "'speciation':{'engine':'phreeqc','input_file':'%s',"
+      "'speciate':'mobile'},"
+      "'inputs':[{'tensor':'left','tensor_element_index':0,'feature':'pH',"
+      "'source':'speciation','quantity':'pH'},"
+      "{'tensor':'right','tensor_element_index':0,'feature':'CaHCO3',"
+      "'source':'speciation','species':'CaHCO3+',"
+      "'quantity':'log10_activity'}],"
+      "'outputs':[{'tensor':'sum','tensor_element_index':0,"
+      "'feature':'out','alquimia_state':'surface_site_density'}]}";
+  printf("S07 pH and complex log10 activity\n");
+  REQUIRE_RUN(Start(&run, config, "add_two_inputs.onnx", "aqueous.pqi"));
+  REQUIRE_RUN(Condition(&run, "initial_2"));
+  REQUIRE_RUN(ReferenceSpeciation("initial_2", &run.state.total_mobile,
+                                  "CaHCO3+", &ref));
+  REQUIRE_RUN(Step(&run));
+  CHECK(Close(run.state.surface_site_density.data[0],
+              ref.pH + log10(ref.activity), 1e-12));
+  CHECK(fabs(ref.pH - 6.5) < 0.01);  /* SOLUTION 2 sets pH 6.5 */
   End(&run);
 }
 
@@ -398,9 +633,11 @@ int main(void)
   setvbuf(stdout, NULL, _IONBF, 0);
   TestS01SetupAndMetadata();
   TestS02ConditionForwarding();
-  TestS03StepNotYetImplemented();
+  TestS03StepTotalInventory();
   TestS04SetupErrors();
   TestS05TwoEngines();
+  TestS06StepMobile();
+  TestS07ComplexAndPH();
   if (num_failures != 0)
   {
     fprintf(stderr, "%d failure(s).\n", num_failures);

@@ -237,6 +237,9 @@ typedef struct {
   ** primary species: their names, number and positivity. */
   bool has_speciation;
   OnnxSpeciation speciation;
+  /* speciate total_inventory: per primary, true when the model conserves
+  ** its inventory, so it goes back in solution before speciating. */
+  bool *speciate_inventory;
 } OnnxEngineState;
 
 /* ------------- HELPER and ONNX-RELATED FUNCTIONS USED HERE ONLY -----------------*/
@@ -1145,6 +1148,110 @@ static double GetAlquimiaValue(
 }
 
 /**
+ * @brief Reads one speciation feature from the speciation engine's last
+ *        auxiliary output.
+ *
+ * Concentrations are molalities [mol/kg water] and activity coefficients
+ * are linear, as documented for AlquimiaAuxiliaryOutputData, so
+ * activity = molality * gamma.
+ */
+static double GetSpeciationFeature(
+    const OnnxSpeciation *speciation,
+    FeatureMapping mapping,
+    AlquimiaEngineStatus *status)
+{
+  const AlquimiaAuxiliaryOutputData *aux = &speciation->aux_output;
+  const AlquimiaVectorDouble *molality = mapping.species_is_complex
+      ? &aux->secondary_free_ion_concentration
+      : &aux->primary_free_ion_concentration;
+  const AlquimiaVectorDouble *gamma = mapping.species_is_complex
+      ? &aux->secondary_activity_coeff
+      : &aux->primary_activity_coeff;
+  double m;
+  double g;
+
+  if (mapping.quantity == kOnnxQuantityPH)
+  {
+    return aux->pH;
+  }
+  if (molality->data == NULL || gamma->data == NULL ||
+      mapping.species_index < 0 || mapping.species_index >= molality->size ||
+      mapping.species_index >= gamma->size)
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX feature '%s': the speciation engine reported no value.",
+             mapping.feature);
+    return 0.0;
+  }
+  m = molality->data[mapping.species_index];
+  g = gamma->data[mapping.species_index];
+  switch (mapping.quantity)
+  {
+    case kOnnxQuantityMolality:
+      return m;
+    case kOnnxQuantityLog10Molality:
+    case kOnnxQuantityLog10Activity:
+    {
+      double x = mapping.quantity == kOnnxQuantityLog10Molality ? m : m * g;
+      if (!(x > 0.0))
+      {
+        status->error = kAlquimiaErrorEngineIntegrity;
+        snprintf(status->message, kAlquimiaMaxStringLength,
+                 "ONNX feature '%s': the speciated value is %g; its "
+                 "logarithm is undefined.", mapping.feature, x);
+        return 0.0;
+      }
+      return log10(x);
+    }
+    case kOnnxQuantityActivityCoefficient:
+      return g;
+    default:  /* kOnnxQuantityActivity */
+      return m * g;
+  }
+}
+
+/**
+ * @brief Speciates the cell before its features are read.
+ *
+ * The speciation engine receives, per primary c, T_c / Vw for components put
+ * back in solution (speciate total_inventory and conserved by the model),
+ * with T_c = Vw * mobile_c + immobile_c, and mobile_c for the others. Its
+ * state is scratch; the host state is not changed here.
+ */
+static bool SpeciateCell(
+    OnnxEngineState *onnx_state,
+    double delta_t,
+    AlquimiaProperties *properties,
+    const AlquimiaState *state,
+    AlquimiaAuxiliaryData *aux_data,
+    int natural_id,
+    AlquimiaEngineStatus *status)
+{
+  OnnxSpeciation *speciation = &onnx_state->speciation;
+  double *totals = speciation->state.total_mobile.data;
+  int n = speciation->sizes.num_primary;
+  double water_volume;
+  int c;
+
+  water_volume = WaterVolumePerBulk(state->porosity, properties, status);
+  if (status->error != kAlquimiaNoError)
+  {
+    return false;
+  }
+  for (c = 0; c < n; ++c)
+  {
+    totals[c] = state->total_mobile.data[c];
+    if (onnx_state->speciate_inventory[c])
+    {
+      totals[c] += state->total_immobile.data[c] / water_volume;
+    }
+  }
+  return OnnxSpeciationStep(speciation, delta_t, properties, state, aux_data,
+                            natural_id, status);
+}
+
+/**
  * @brief Reads one model input in the model's units.
  * @param[in] implicit_units Version 1: total_immobile is converted from
  *        mol/m^3 bulk to mol/L water, and nothing else is converted.
@@ -1156,11 +1263,14 @@ static double GetAlquimiaValue(
 static double GetAlquimiaModelInput(
     const AlquimiaState *state,
     const AlquimiaProperties *properties,
+    const OnnxSpeciation *speciation,
     FeatureMapping mapping,
     bool implicit_units,
     AlquimiaEngineStatus *status)
 {
-  double value = GetAlquimiaValue(state, properties, mapping, status);
+  double value = mapping.alquimia_state == kFieldSpeciation
+      ? GetSpeciationFeature(speciation, mapping, status)
+      : GetAlquimiaValue(state, properties, mapping, status);
   if (status->error != kAlquimiaNoError)
   {
     return 0.0;
@@ -1355,6 +1465,41 @@ static bool BuildPairedOutputLookup(
                     kFieldTotalMobileImmobile, mapping->alquimia_state_index) ||
         HasMapping(onnx_state->output_mappings, onnx_state->total_flat_outputs,
                    paired_state, mapping->alquimia_state_index);
+  }
+  return true;
+}
+
+/* With speciate total_inventory, marks the primaries whose inventory the
+** model conserves; those go back in solution before speciating. */
+static bool BuildSpeciateInventory(
+    OnnxEngineState *onnx_state,
+    AlquimiaEngineStatus *status)
+{
+  size_t i;
+  if (!onnx_state->has_speciation)
+  {
+    return true;
+  }
+  onnx_state->speciate_inventory = (bool *)calloc(
+      (size_t)onnx_state->speciation.sizes.num_primary, sizeof(bool));
+  if (onnx_state->speciate_inventory == NULL)
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "Memory allocation failed for the ONNX speciation totals.");
+    return false;
+  }
+  if (onnx_state->onnx_config.speciate != kOnnxSpeciateTotalInventory)
+  {
+    return true;
+  }
+  for (i = 0; i < onnx_state->total_flat_outputs; ++i)
+  {
+    const FeatureMapping *mapping = &onnx_state->output_mappings[i];
+    if (mapping->conserve)
+    {
+      onnx_state->speciate_inventory[mapping->alquimia_state_index] = true;
+    }
   }
   return true;
 }
@@ -1882,7 +2027,8 @@ void onnx_alquimia_setup(
       !InspectTensors(ort, false, &onnx_state->output_tensors,
                       &onnx_state->total_flat_outputs, status) ||
       !BuildConfigMappings(onnx_state, sizes, status) ||
-      !BuildPairedOutputLookup(onnx_state, status))
+      !BuildPairedOutputLookup(onnx_state, status) ||
+      !BuildSpeciateInventory(onnx_state, status))
   {
     goto fail;
   }
@@ -1945,6 +2091,8 @@ void onnx_alquimia_shutdown(
     onnx_state->output_mappings = NULL;
     free(onnx_state->output_has_paired_mapping);
     onnx_state->output_has_paired_mapping = NULL;
+    free(onnx_state->speciate_inventory);
+    onnx_state->speciate_inventory = NULL;
 
     ReleaseOrtTensors(&onnx_state->input_tensors, &onnx_state->ort);
     ReleaseOrtTensors(&onnx_state->output_tensors, &onnx_state->ort);
@@ -2195,10 +2343,6 @@ void onnx_alquimia_reactionstepoperatorsplit(
   status->error = kAlquimiaNoError;
   status->message[0] = '\0';
 
-  (void)delta_t;
-  (void)aux_data;
-  (void)natural_id;
-
   onnx_state = EngineFromHandle(onnx_engine_state, "ReactionStepOperatorSplit", status);
   if (onnx_state == NULL)
   {
@@ -2207,15 +2351,13 @@ void onnx_alquimia_reactionstepoperatorsplit(
 
 
 
-  if (onnx_state->has_speciation)
+  implicit_units = onnx_state->onnx_config.schema_version < 2;
+  if (onnx_state->has_speciation &&
+      !SpeciateCell(onnx_state, delta_t, properties, state, aux_data,
+                    natural_id, status))
   {
-    status->error = kAlquimiaErrorUnsupportedFunctionality;
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "ONNX reaction step with a speciation engine is not "
-             "implemented yet.");
     return;
   }
-  implicit_units = onnx_state->onnx_config.schema_version < 2;
   old_porosity = state->porosity;
   new_porosity = old_porosity;
 
@@ -2226,8 +2368,8 @@ void onnx_alquimia_reactionstepoperatorsplit(
     for (k = 0; k < onnx_state->input_tensors.total_size[i]; ++k, ++flat_index)
     {
       onnx_state->input_tensors.data[i][k] = GetAlquimiaModelInput(
-          state, properties, onnx_state->input_mappings[flat_index],
-          implicit_units, status);
+          state, properties, &onnx_state->speciation,
+          onnx_state->input_mappings[flat_index], implicit_units, status);
       if (status->error != kAlquimiaNoError)
       {
         return;
