@@ -1,0 +1,67 @@
+# Minimal Ca-Na-Cl-carbonate database for the ONNX speciation tests.
+# Log K values as in the PHREEQC unit tests (test_alquimia_phreeqc.c).
+SOLUTION_MASTER_SPECIES
+H       H+      -1.0  H       1.008
+H(0)    H2      0.0   H
+H(1)    H+      -1.0  H
+E       e-      0.0   0.0     0.0
+O       H2O     0.0   O       16.00
+O(0)    O2      0.0   O
+O(-2)   H2O     0.0   0.0
+C       CO3-2   2.0   HCO3    12.011
+Ca      Ca+2    0.0   Ca      40.08
+Na      Na+     0.0   Na      22.99
+Cl      Cl-     0.0   Cl      35.453
+
+SOLUTION_SPECIES
+H+ = H+
+  -gamma 9.0 0.0
+e- = e-
+H2O = H2O
+H2O = OH- + H+
+  -log_k -13.9951
+  -gamma 3.5 0.041
+2H2O = O2 + 4H+ + 4e-
+  -log_k -86.08
+2H+ + 2e- = H2
+  -log_k -3.15
+CO3-2 = CO3-2
+  -gamma 4.5 0.041
+CO3-2 + H+ = HCO3-
+  -log_k 10.3288
+  -gamma 4.0 0.041
+CO3-2 + 2H+ = CO2 + H2O
+  -log_k 16.6735
+Ca+2 = Ca+2
+  -gamma 6.0 0.041
+Ca+2 + H2O = CaOH+ + H+
+  -log_k -12.85
+  -gamma 4.0 0.041
+Ca+2 + CO3-2 + H+ = CaHCO3+
+  -log_k 11.3755
+  -gamma 4.0 0.041
+Ca+2 + CO3-2 = CaCO3
+  -log_k 3.3271
+Na+ = Na+
+  -gamma 4.0 0.041
+Cl- = Cl-
+  -gamma 3.0 0.041
+
+PHASES
+Calcite
+  CaCO3 = Ca+2 + CO3-2
+  -log_k -8.4801
+CO2(g)
+  CO2 = CO2
+  -log_k -1.468
+
+EXCHANGE_MASTER_SPECIES
+  X  X-
+EXCHANGE_SPECIES
+  X- = X-
+    -log_k 0.0
+  Na+ + X- = NaX
+    -log_k 0.0
+  Ca+2 + 2X- = CaX2
+    -log_k 0.8
+END

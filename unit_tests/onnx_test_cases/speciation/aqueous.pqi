@@ -1,0 +1,18 @@
+# Aqueous-only speciation input: two solutions, selected by the
+# condition names initial_1 and initial_2.
+DATABASE ca_carbonate.dat
+SOLUTION 1
+  units mol/L
+  pH 7.5
+  Ca 1.0e-3
+  C  2.0e-3
+  Na 1.0e-3
+  Cl 1.0e-3 charge
+SOLUTION 2
+  units mol/L
+  pH 6.5
+  Ca 2.0e-3
+  C  1.0e-3 CO2(g) -3.5
+  Na 1.0e-3
+  Cl 1.0e-3 charge
+END

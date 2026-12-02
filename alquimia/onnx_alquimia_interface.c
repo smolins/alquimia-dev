@@ -75,6 +75,7 @@
 #include "alquimia/alquimia_constants.h"
 #include "alquimia/alquimia_util.h"
 #include "alquimia/onnx_alquimia_config.h"
+#include "alquimia/onnx_speciation.h"
 
 /* --------------------DATA STRUCTURES USED HERE ONLY ----------------------------*/
 /* AlquimiaState fields that config mappings can name. The order must match
@@ -95,6 +96,7 @@ typedef enum {
   /* Schema version 2 only, not nameable as alquimia_state: */
   kFieldTotalInventory,  /* derived: 1000*phi*Sw*mobile + immobile, mol/m^3 bulk */
   kFieldConstant,        /* a constant input; no state storage */
+  kFieldSpeciation,      /* read from the speciation engine; no state storage */
   kFieldCount  /* number of fields; keep last */
 } StateField;
 
@@ -164,6 +166,7 @@ static const FieldInfo kFieldTable[] = {
   {"total_inventory", false, kNoOffset,
    offsetof(AlquimiaSizes, num_primary), kNoOffset, kBasisPerBulk},
   {"constant", true, kNoOffset, kNoOffset, kNoOffset, kBasisNone},
+  {"speciation", true, kNoOffset, kNoOffset, kNoOffset, kBasisNone},
 };
 
 /* Compile-time check that kFieldTable has one entry per StateField. */
@@ -185,6 +188,10 @@ typedef struct {
   OnnxAlquimiaTransform transform;
   double value;   /* kFieldConstant */
   bool conserve;  /* outputs: conserve the total inventory */
+  /* kFieldSpeciation: what to read, and the species (unused for pH). */
+  OnnxAlquimiaQuantity quantity;
+  bool species_is_complex;  /* aqueous complex, else primary species */
+  int species_index;
 } FeatureMapping;
 
 /* The model's input or output tensors, in session order. */
@@ -225,6 +232,11 @@ typedef struct {
   FeatureMapping *output_mappings; /* Array of size total_flat_outputs */
   /* Parallel lookup indicating that the paired phase is also an output. */
   bool *output_has_paired_mapping;
+
+  /* Optional speciation engine (config "speciation" block). It owns the
+  ** primary species: their names, number and positivity. */
+  bool has_speciation;
+  OnnxSpeciation speciation;
 } OnnxEngineState;
 
 /* ------------- HELPER and ONNX-RELATED FUNCTIONS USED HERE ONLY -----------------*/
@@ -340,9 +352,9 @@ static bool ParseConfigMapping(
 
   memset(mapping, 0, sizeof(*mapping));
   mapping->scale = 1.0;
+  /* Fields from kFieldTotalInventory on are internal, not nameable. */
   if (!FindField(alquimia_state, &mapping->alquimia_state) ||
-      mapping->alquimia_state == kFieldTotalInventory ||
-      mapping->alquimia_state == kFieldConstant)
+      mapping->alquimia_state >= kFieldTotalInventory)
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
@@ -378,12 +390,41 @@ static bool ParseConfigMapping(
 static bool MappingFromEntry(
     const OnnxAlquimiaMapping *entry,
     bool is_output,
+    const OnnxSpeciation *speciation,
     FeatureMapping *mapping,
     AlquimiaEngineStatus *status)
 {
   FieldBasis field_basis;
 
-  if (entry->source == kOnnxSourceDerived ||
+  if (entry->source == kOnnxSourceSpeciation)
+  {
+    memset(mapping, 0, sizeof(*mapping));
+    mapping->alquimia_state = kFieldSpeciation;
+    mapping->quantity = entry->quantity;
+    if (entry->quantity != kOnnxQuantityPH &&
+        (speciation == NULL ||
+         !OnnxSpeciationFindSpecies(speciation, entry->species,
+                                    &mapping->species_is_complex,
+                                    &mapping->species_index)))
+    {
+      char primaries[256] = "";
+      char complexes[256] = "";
+      if (speciation != NULL)
+      {
+        OnnxSpeciationListNames(&speciation->meta_data.primary_names,
+                                primaries, sizeof(primaries));
+        OnnxSpeciationListNames(&speciation->meta_data.aqueous_complex_names,
+                                complexes, sizeof(complexes));
+      }
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "ONNX feature '%s': species '%s' is not known to the "
+               "speciation engine. Primaries: %s. Complexes: %s.",
+               entry->feature, entry->species, primaries, complexes);
+      return false;
+    }
+  }
+  else if (entry->source == kOnnxSourceDerived ||
       entry->source == kOnnxSourceConstant)
   {
     memset(mapping, 0, sizeof(*mapping));
@@ -409,6 +450,43 @@ static bool MappingFromEntry(
   else if (!ParseConfigMapping(entry->alquimia_state,
                                entry->alquimia_state_index, mapping, status))
   {
+    return false;
+  }
+  /* A component name selects the primary species of the speciation engine. */
+  if (entry->component != NULL)
+  {
+    int index = speciation != NULL
+        ? OnnxSpeciationFindPrimary(speciation, entry->component) : -1;
+    if (index < 0)
+    {
+      char primaries[256] = "";
+      if (speciation != NULL)
+      {
+        OnnxSpeciationListNames(&speciation->meta_data.primary_names,
+                                primaries, sizeof(primaries));
+      }
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "ONNX feature '%s': component '%s' is not a primary species "
+               "of the speciation engine (%s).", entry->feature,
+               entry->component, primaries);
+      return false;
+    }
+    mapping->alquimia_state_index = index;
+  }
+  /* With a speciation engine, primary-indexed fields must fit its primaries. */
+  if (speciation != NULL &&
+      (FieldInfoFor(mapping->alquimia_state)->size_offset ==
+           offsetof(AlquimiaSizes, num_primary) ||
+       FieldInfoFor(mapping->alquimia_state)->size_offset ==
+           offsetof(AlquimiaSizes, num_sorbed)) &&
+      mapping->alquimia_state_index >= speciation->sizes.num_primary)
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX feature '%s': index %d is past the %d primary species of "
+             "the speciation engine.", entry->feature,
+             mapping->alquimia_state_index, speciation->sizes.num_primary);
     return false;
   }
   mapping->feature = entry->feature;
@@ -569,8 +647,13 @@ static bool ValidateFeatureNames(
       bool same_index =
           earlier->alquimia_state_index == later->alquimia_state_index;
       bool same_field = earlier->alquimia_state == later->alquimia_state;
+      /* With a speciation engine, primary names come from the engine, so
+      ** features on primary-indexed fields do not name anything. */
       bool shares = SharesMetadataNames(earlier->alquimia_state,
-                                        later->alquimia_state);
+                                        later->alquimia_state) &&
+                    !(onnx_state->has_speciation &&
+                      FieldInfoFor(later->alquimia_state)->names_offset ==
+                          offsetof(AlquimiaProblemMetaData, primary_names));
 
       if (strcmp(earlier->feature, later->feature) == 0)
       {
@@ -654,12 +737,15 @@ static bool ResolveConditionMapping(
     {
       continue;
     }
-    if (input->alquimia_state == kFieldConstant)
+    if (input->alquimia_state == kFieldConstant ||
+        input->alquimia_state == kFieldSpeciation)
     {
       status->error = kAlquimiaErrorEngineIntegrity;
       snprintf(status->message, kAlquimiaMaxStringLength,
-               "Condition feature '%s' is a constant input and cannot be "
-               "set by a condition.", item->feature);
+               "Condition feature '%s' is a %s input and cannot be set by a "
+               "condition.", item->feature,
+               input->alquimia_state == kFieldConstant ? "constant"
+                                                       : "speciation");
       return false;
     }
     /* Bare number for a repeated name or a derived total: ambiguous. */
@@ -722,6 +808,7 @@ static bool BuildRoleMappings(
     size_t total_flat,
     FeatureMapping *mappings,
     bool is_output,
+    const OnnxSpeciation *speciation,
     AlquimiaSizes *sizes,
     AlquimiaEngineStatus *status)
 {
@@ -759,7 +846,8 @@ static bool BuildRoleMappings(
     }
     /* The feature name is not copied: onnx_config lives as long as the
     ** engine. */
-    if (!MappingFromEntry(entry, is_output, &mappings[flat_index], status))
+    if (!MappingFromEntry(entry, is_output, speciation, &mappings[flat_index],
+                          status))
     {
       goto done;
     }
@@ -799,6 +887,8 @@ static bool BuildConfigMappings(
     AlquimiaEngineStatus *status)
 {
   const OnnxAlquimiaConfig *config = &onnx_state->onnx_config;
+  const OnnxSpeciation *speciation =
+      onnx_state->has_speciation ? &onnx_state->speciation : NULL;
   size_t i;
   size_t j;
 
@@ -819,11 +909,13 @@ static bool BuildConfigMappings(
   if (!BuildRoleMappings(config->inputs, config->num_inputs,
                          &onnx_state->input_tensors,
                          onnx_state->total_flat_inputs,
-                         onnx_state->input_mappings, false, sizes, status) ||
+                         onnx_state->input_mappings, false, speciation,
+                         sizes, status) ||
       !BuildRoleMappings(config->outputs, config->num_outputs,
                          &onnx_state->output_tensors,
                          onnx_state->total_flat_outputs,
-                         onnx_state->output_mappings, true, sizes, status) ||
+                         onnx_state->output_mappings, true, speciation,
+                         sizes, status) ||
       !ValidateFeatureNames(onnx_state, status))
   {
     return false;
@@ -845,11 +937,33 @@ static bool BuildConfigMappings(
       {
         return false;
       }
+      /* The speciation engine owns the aqueous totals. */
+      if (mapping.feature != NULL && speciation != NULL &&
+          (mapping.alquimia_state == kFieldTotalMobile ||
+           mapping.alquimia_state == kFieldTotalImmobile))
+      {
+        status->error = kAlquimiaErrorEngineIntegrity;
+        snprintf(status->message, kAlquimiaMaxStringLength,
+                 "Condition '%s' sets %s for feature '%s', but the "
+                 "speciation engine sets the aqueous totals.",
+                 condition->name, FieldInfoFor(mapping.alquimia_state)->name,
+                 condition->items[j].feature);
+        return false;
+      }
       if (mapping.feature != NULL)
       {
         UpdateSizesForMapping(&mapping, sizes);
       }
     }
+  }
+  /* The speciation engine sets the primary species and the auxiliary data,
+  ** which the host passes back to it unchanged. */
+  if (speciation != NULL)
+  {
+    sizes->num_primary = speciation->sizes.num_primary;
+    sizes->num_sorbed = speciation->sizes.num_primary;
+    sizes->num_aux_integers = speciation->sizes.num_aux_integers;
+    sizes->num_aux_doubles = speciation->sizes.num_aux_doubles;
   }
   /* Version 2: sorbed totals are indexed like the primary species, so a
   ** model that maps only total_immobile still gets matching primaries
@@ -1653,53 +1767,6 @@ static bool InspectTensors(
 /* ------------------------ ALQUIMIA FUNCTIONS -------------------------------*/
 
 /**
- * @brief Rejects schema version 2 features this engine does not run yet.
- * @return True when the config only uses what version 1 already runs.
- *
- * Version 2 parses fully, but the speciation engine (the speciation block,
- * source speciation, and component names) comes in later stages. Remove
- * each check together with its implementation.
- */
-static bool CheckImplementedV2(
-    const OnnxAlquimiaConfig *config,
-    AlquimiaEngineStatus *status)
-{
-  size_t i;
-  if (config->schema_version != 2)
-  {
-    return true;
-  }
-  if (config->has_speciation)
-  {
-    snprintf(status->message, kAlquimiaMaxStringLength,
-             "ONNX config: the speciation block is not implemented yet.");
-    return false;
-  }
-  for (i = 0; i < config->num_inputs + config->num_outputs; ++i)
-  {
-    const OnnxAlquimiaMapping *m = i < config->num_inputs
-        ? &config->inputs[i] : &config->outputs[i - config->num_inputs];
-    const char *what = NULL;
-    if (m->source == kOnnxSourceSpeciation)
-    {
-      what = "source 'speciation'";
-    }
-    else if (m->component != NULL)
-    {
-      what = "'component'";
-    }
-    if (what != NULL)
-    {
-      snprintf(status->message, kAlquimiaMaxStringLength,
-               "ONNX config feature '%s' uses %s, which is not implemented "
-               "yet.", m->feature, what);
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
  * @brief Initializes an ONNX engine from a versioned JSON sidecar config.
  * @param[in] input_filename JSON config path; relative model paths resolve from its
  *        directory.
@@ -1748,19 +1815,31 @@ void onnx_alquimia_setup(
     status->error = kAlquimiaErrorEngineIntegrity;
     goto fail;
   }
-  if (!CheckImplementedV2(&onnx_state->onnx_config, status))
-  {
-    status->error = kAlquimiaErrorEngineIntegrity;
-    goto fail;
-  }
   onnx_state->hands_off = hands_off;
-  if (hands_off && onnx_state->onnx_config.num_conditions == 0)
+  /* With a speciation engine, conditions come from its own input, and JSON
+  ** conditions are optional. */
+  if (hands_off && onnx_state->onnx_config.num_conditions == 0 &&
+      !onnx_state->onnx_config.has_speciation)
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
              "ONNX hands-off setup requires at least one JSON condition.");
     goto fail;
   }
+  /* The optional speciation engine is set up before the mappings, which
+  ** resolve component and species names against it. */
+  if (onnx_state->onnx_config.has_speciation)
+  {
+    onnx_state->has_speciation = true;
+    if (!OnnxSpeciationSetup(&onnx_state->speciation,
+                             onnx_state->onnx_config.speciation_engine,
+                             onnx_state->onnx_config.speciation_input_path,
+                             hands_off, status))
+    {
+      goto fail;
+    }
+  }
+
   /* Checked here for a clearer message than ONNX Runtime's load error. */
   f = fopen(onnx_state->onnx_config.model_path, "rb");
   if (f == NULL)
@@ -1899,6 +1978,10 @@ void onnx_alquimia_shutdown(
       onnx_state->ort.env = NULL;
     }
   }
+  if (onnx_state->has_speciation)
+  {
+    OnnxSpeciationShutdown(&onnx_state->speciation);
+  }
   OnnxAlquimiaFreeConfig(&onnx_state->onnx_config);
   free(onnx_state);
   *(OnnxEngineState **)onnx_engine_state = NULL;
@@ -1933,9 +2016,6 @@ void onnx_alquimia_processcondition(
   status->error = kAlquimiaNoError;
   status->message[0] = '\0';
 
-  (void)aux_data;
-  (void)properties;
-
   onnx_state = EngineFromHandle(onnx_engine_state, "ProcessCondition", status);
   if (onnx_state == NULL)
   {
@@ -1947,6 +2027,51 @@ void onnx_alquimia_processcondition(
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength, "Invalid state pointer in ProcessCondition.");
+    return;
+  }
+
+  /* With a speciation engine, the condition goes to the engine, which sets
+  ** the aqueous totals (pH, charge balance, gas equilibria) from its own
+  ** input, or from the driver's constraints. A JSON condition with the same
+  ** name, if any, then sets the state the engine does not own. */
+  if (onnx_state->has_speciation)
+  {
+    if (!OnnxSpeciationProcessCondition(&onnx_state->speciation, condition,
+                                        properties, state, aux_data, status))
+    {
+      return;
+    }
+    if (condition == NULL || condition->name == NULL || !onnx_state->hands_off)
+    {
+      return;
+    }
+    for (c = 0; c < (int)onnx_state->onnx_config.num_conditions; ++c)
+    {
+      const OnnxAlquimiaCondition *json_condition =
+          &onnx_state->onnx_config.conditions[c];
+      if (strcmp(json_condition->name, condition->name) != 0)
+      {
+        continue;
+      }
+      for (k = 0; k < json_condition->num_items; ++k)
+      {
+        FeatureMapping mapping;
+        if (!ResolveConditionMapping(onnx_state, &json_condition->items[k],
+                                     &mapping, status))
+        {
+          return;
+        }
+        if (mapping.feature != NULL)
+        {
+          SetAlquimiaValue(state, mapping, json_condition->items[k].value,
+                           status);
+          if (status->error != kAlquimiaNoError)
+          {
+            return;
+          }
+        }
+      }
+    }
     return;
   }
 
@@ -2082,6 +2207,14 @@ void onnx_alquimia_reactionstepoperatorsplit(
 
 
 
+  if (onnx_state->has_speciation)
+  {
+    status->error = kAlquimiaErrorUnsupportedFunctionality;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX reaction step with a speciation engine is not "
+             "implemented yet.");
+    return;
+  }
   implicit_units = onnx_state->onnx_config.schema_version < 2;
   old_porosity = state->porosity;
   new_porosity = old_porosity;
@@ -2233,19 +2366,38 @@ void onnx_alquimia_getproblemmetadata(
   }
 
 
-  for (i = 0; i < onnx_state->total_flat_inputs; ++i)
+  for (i = 0; i < onnx_state->total_flat_inputs + onnx_state->total_flat_outputs;
+       ++i)
   {
-    FeatureMapping mapping = onnx_state->input_mappings[i];
+    FeatureMapping mapping = i < onnx_state->total_flat_inputs
+        ? onnx_state->input_mappings[i]
+        : onnx_state->output_mappings[i - onnx_state->total_flat_inputs];
     AlquimiaVectorString *metadata_name = MetadataNamesForMapping(
         meta_data, mapping.alquimia_state);
-    StoreMetadataName(metadata_name, mapping.alquimia_state_index, mapping.feature);
-  }
-  for (i = 0; i < onnx_state->total_flat_outputs; ++i)
-  {
-    FeatureMapping mapping = onnx_state->output_mappings[i];
-    AlquimiaVectorString *metadata_name = MetadataNamesForMapping(
-        meta_data, mapping.alquimia_state);
+    if (onnx_state->has_speciation &&
+        metadata_name == &meta_data->primary_names)
+    {
+      continue;  /* set from the speciation engine below */
+    }
     StoreMetadataName(metadata_name, mapping.alquimia_state_index,
                       mapping.feature);
+  }
+
+  /* Primary names and positivity come from the speciation engine. */
+  if (onnx_state->has_speciation)
+  {
+    const AlquimiaProblemMetaData *engine_meta =
+        &onnx_state->speciation.meta_data;
+    int p;
+    for (p = 0; p < engine_meta->primary_names.size; ++p)
+    {
+      StoreMetadataName(&meta_data->primary_names, p,
+                        engine_meta->primary_names.data[p]);
+      if (meta_data->positivity.data != NULL && p < meta_data->positivity.size &&
+          engine_meta->positivity.data != NULL)
+      {
+        meta_data->positivity.data[p] = engine_meta->positivity.data[p];
+      }
+    }
   }
 }

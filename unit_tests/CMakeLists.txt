@@ -25,6 +25,14 @@ if (ALQUIMIA_HAVE_ONNX)
   set_tests_properties(test_alquimia_onnx_config_v2_exe PROPERTIES
     LABELS "onnx;unit;config")
 
+  # test_alquimia_onnx_speciation.c: ONNX with PhreeqcRM as speciation engine
+  if (ALQUIMIA_HAVE_PHREEQC)
+    add_alquimia_unit_test(test_alquimia_onnx_speciation_exe
+      test_alquimia_onnx_speciation.c)
+    set_tests_properties(test_alquimia_onnx_speciation_exe PROPERTIES
+      LABELS "onnx;phreeqc;unit;speciation")
+  endif()
+
   # test_alquimia_onnx_failures.c
   add_alquimia_unit_test(test_alquimia_onnx_failures_exe
     test_alquimia_onnx_failures.c onnx_test_utils.c)

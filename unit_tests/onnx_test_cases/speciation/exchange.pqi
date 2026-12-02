@@ -1,0 +1,13 @@
+# Not aqueous-only: defines an exchanger.
+DATABASE ca_carbonate.dat
+SOLUTION 1
+  units mol/L
+  pH 7.5
+  Ca 1.0e-3
+  C  2.0e-3
+  Na 1.0e-3
+  Cl 1.0e-3 charge
+EXCHANGE 1
+  X 1.0e-3
+  -equilibrate 1
+END

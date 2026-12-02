@@ -13,15 +13,14 @@
 **
 ** Notes:
 **
-**  * V01-V05 call OnnxAlquimiaLoadConfig directly; no ONNX model is loaded.
+**  * V01-V04 call OnnxAlquimiaLoadConfig directly; no ONNX model is loaded.
+**  * V05 checks that speciation engine errors reach ONNX Setup.
 **  * V06-V11 run the deterministic test models through the engine to check
 **    unit conversion, constants, the derived total inventory and conserve.
 **  * JSON is written with single quotes for readability and converted to
 **    double quotes before parsing, so test strings must not contain '.
 **  * Uses its own temporary file so it can run in parallel with the other
 **    ONNX tests.
-**  * The last case checks that Setup rejects version 2 features that are
-**    parsed but not implemented yet.
 **
 ** ****************************************************************************
 */
@@ -407,8 +406,8 @@ static void TestV04Failures(void)
       "missing input feature 'f'");
 }
 
-/* Version 2 features that are parsed but not run yet fail at Setup. */
-static void TestV05NotImplementedAtSetup(void)
+/* Errors from the speciation engine are reported by ONNX Setup. */
+static void TestV05SpeciationEngineErrors(void)
 {
   static const struct
   {
@@ -416,13 +415,15 @@ static void TestV05NotImplementedAtSetup(void)
     const char *json;
     const char *expected;
   } cases[] = {
-      {"speciation block",
+      /* PhreeqcRM is either not built ("is not available") or cannot open
+      ** aq.pqi ("setup failed"); both name the speciation engine. */
+      {"speciation engine error",
        V2_HEAD SPECIATION "'conditions':{'c1':{'f':1}},"
        ONE_INPUT("'alquimia_state':'porosity'"),
-       "speciation block is not implemented yet"},
+       "ONNX speciation engine 'phreeqc'"},
   };
   size_t i;
-  printf("V05 version 2 features not implemented yet\n");
+  printf("V05 speciation engine errors at setup\n");
   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
   {
     AlquimiaInterface interface;
@@ -761,7 +762,7 @@ int main(void)
   TestV02StandaloneModel();
   TestV03Version1Unchanged();
   TestV04Failures();
-  TestV05NotImplementedAtSetup();
+  TestV05SpeciationEngineErrors();
   TestV06InputConversion();
   TestV07OutputInverse();
   TestV08Offset();
