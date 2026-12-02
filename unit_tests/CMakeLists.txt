@@ -19,6 +19,12 @@ if (ALQUIMIA_HAVE_ONNX)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     LABELS "onnx;unit;config;mapping")
 
+  # test_alquimia_onnx_config_v2.c: schema version 2 parser
+  add_alquimia_unit_test(test_alquimia_onnx_config_v2_exe
+    test_alquimia_onnx_config_v2.c)
+  set_tests_properties(test_alquimia_onnx_config_v2_exe PROPERTIES
+    LABELS "onnx;unit;config")
+
   # test_alquimia_onnx_failures.c
   add_alquimia_unit_test(test_alquimia_onnx_failures_exe
     test_alquimia_onnx_failures.c onnx_test_utils.c)

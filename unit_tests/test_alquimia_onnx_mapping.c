@@ -690,7 +690,7 @@ static void TestE02ConfigContractFailures(void)
 
   ONNX_TEST_EXPECT(&num_failures, __func__, "OnnxExpectConfigSetupFailure failed",
       OnnxExpectConfigSetupFailure(&interface, &status, "E02 unsupported schema version",
-      "{\"schema_version\":2,\"model\":\"" ONNX_TEST_EX8_MODEL_PATH
+      "{\"schema_version\":3,\"model\":\"" ONNX_TEST_EX8_MODEL_PATH
       "\",\"inputs\":[],\"outputs\":[]}", "schema_version"), NULL);
 
   /* | E03 | Required top-level object or array is missing | Setup error naming the property | */

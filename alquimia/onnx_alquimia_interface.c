@@ -1389,6 +1389,68 @@ static bool InspectTensors(
 /* ------------------------ ALQUIMIA FUNCTIONS -------------------------------*/
 
 /**
+ * @brief Rejects schema version 2 features this engine does not run yet.
+ * @return True when the config only uses what version 1 already runs.
+ *
+ * Version 2 parses fully, but speciation, derived and constant sources,
+ * component names and unit conversion are implemented in later stages.
+ * total_immobile is also rejected: version 1 converts it implicitly to
+ * mol/L water, version 2 only through basis. Remove each check together with
+ * its implementation.
+ */
+static bool CheckImplementedV2(
+    const OnnxAlquimiaConfig *config,
+    AlquimiaEngineStatus *status)
+{
+  size_t i;
+  if (config->schema_version != 2)
+  {
+    return true;
+  }
+  if (config->has_speciation)
+  {
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX config: the speciation block is not implemented yet.");
+    return false;
+  }
+  for (i = 0; i < config->num_inputs + config->num_outputs; ++i)
+  {
+    const OnnxAlquimiaMapping *m = i < config->num_inputs
+        ? &config->inputs[i] : &config->outputs[i - config->num_inputs];
+    const char *what = NULL;
+    if (m->source != kOnnxSourceState)
+    {
+      what = "a source other than 'state'";
+    }
+    else if (m->component != NULL)
+    {
+      what = "'component'";
+    }
+    else if (m->basis != kOnnxBasisNative || m->scale != 1.0 ||
+             m->offset != 0.0 || m->transform != kOnnxTransformNone)
+    {
+      what = "unit conversion (basis, scale, offset, transform)";
+    }
+    else if (m->conserve_total_inventory)
+    {
+      what = "'conserve'";
+    }
+    else if (strcmp(m->alquimia_state, "total_immobile") == 0)
+    {
+      what = "total_immobile (its version 2 units are not implemented)";
+    }
+    if (what != NULL)
+    {
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "ONNX config feature '%s' uses %s, which is not implemented "
+               "yet.", m->feature, what);
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * @brief Initializes an ONNX engine from a versioned JSON sidecar config.
  * @param[in] input_filename JSON config path; relative model paths resolve from its
  *        directory.
@@ -1433,6 +1495,11 @@ void onnx_alquimia_setup(
   /* JSON config: model path, tensor-to-state mappings, conditions. */
   if (!OnnxAlquimiaLoadConfig(input_filename, &onnx_state->onnx_config,
                               status->message, kAlquimiaMaxStringLength))
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    goto fail;
+  }
+  if (!CheckImplementedV2(&onnx_state->onnx_config, status))
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     goto fail;
