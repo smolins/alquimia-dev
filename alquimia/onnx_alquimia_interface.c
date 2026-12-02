@@ -92,8 +92,18 @@ typedef enum {
   kFieldSurfaceSiteDensity,
   kFieldCationExchangeCapacity,
   kFieldGasConcentration,
+  /* Schema version 2 only, not nameable as alquimia_state: */
+  kFieldTotalInventory,  /* derived: 1000*phi*Sw*mobile + immobile, mol/m^3 bulk */
+  kFieldConstant,        /* a constant input; no state storage */
   kFieldCount  /* number of fields; keep last */
 } StateField;
+
+/* Which basis a field is expressed on, for the version 2 basis key. */
+typedef enum {
+  kBasisNone,      /* scalars and fields without a volume basis */
+  kBasisPerWater,  /* per L of water, e.g. total_mobile [mol/L] */
+  kBasisPerBulk    /* per m^3 of bulk, e.g. total_immobile [mol/m^3] */
+} FieldBasis;
 
 /* Marks a table offset that does not apply to a field. */
 #define kNoOffset SIZE_MAX
@@ -108,46 +118,52 @@ typedef struct {
   size_t names_offset;  /* AlquimiaVectorString in AlquimiaProblemMetaData;
                         ** kNoOffset for scalars. Fields sharing a names
                         ** vector must share feature names at each index. */
+  FieldBasis basis;     /* what basis water/bulk converts from */
 } FieldInfo;
 
 static const FieldInfo kFieldTable[] = {
   {"water_density", true, offsetof(AlquimiaState, water_density),
-   kNoOffset, kNoOffset},
+   kNoOffset, kNoOffset, kBasisNone},
   {"porosity", true, offsetof(AlquimiaState, porosity),
-   kNoOffset, kNoOffset},
+   kNoOffset, kNoOffset, kBasisNone},
   {"temperature", true, offsetof(AlquimiaState, temperature),
-   kNoOffset, kNoOffset},
+   kNoOffset, kNoOffset, kBasisNone},
   {"aqueous_pressure", true, offsetof(AlquimiaState, aqueous_pressure),
-   kNoOffset, kNoOffset},
+   kNoOffset, kNoOffset, kBasisNone},
   {"total_mobile", false, offsetof(AlquimiaState, total_mobile),
    offsetof(AlquimiaSizes, num_primary),
-   offsetof(AlquimiaProblemMetaData, primary_names)},
+   offsetof(AlquimiaProblemMetaData, primary_names), kBasisPerWater},
   {"total_immobile", false, offsetof(AlquimiaState, total_immobile),
    offsetof(AlquimiaSizes, num_sorbed),
-   offsetof(AlquimiaProblemMetaData, primary_names)},
-  /* Also needs num_sorbed; see UpdateSizesForMapping. */
+   offsetof(AlquimiaProblemMetaData, primary_names), kBasisPerBulk},
+  /* Version 1 only. Also needs num_sorbed; see UpdateSizesForMapping. */
   {"total_mobile_immobile", false, kNoOffset,
    offsetof(AlquimiaSizes, num_primary),
-   offsetof(AlquimiaProblemMetaData, primary_names)},
+   offsetof(AlquimiaProblemMetaData, primary_names), kBasisPerWater},
   {"mineral_volume_fraction", false,
    offsetof(AlquimiaState, mineral_volume_fraction),
    offsetof(AlquimiaSizes, num_minerals),
-   offsetof(AlquimiaProblemMetaData, mineral_names)},
+   offsetof(AlquimiaProblemMetaData, mineral_names), kBasisPerBulk},
   {"mineral_specific_surface_area", false,
    offsetof(AlquimiaState, mineral_specific_surface_area),
    offsetof(AlquimiaSizes, num_minerals),
-   offsetof(AlquimiaProblemMetaData, mineral_names)},
+   offsetof(AlquimiaProblemMetaData, mineral_names), kBasisPerBulk},
   {"surface_site_density", false,
    offsetof(AlquimiaState, surface_site_density),
    offsetof(AlquimiaSizes, num_surface_sites),
-   offsetof(AlquimiaProblemMetaData, surface_site_names)},
+   offsetof(AlquimiaProblemMetaData, surface_site_names), kBasisPerBulk},
   {"cation_exchange_capacity", false,
    offsetof(AlquimiaState, cation_exchange_capacity),
    offsetof(AlquimiaSizes, num_ion_exchange_sites),
-   offsetof(AlquimiaProblemMetaData, ion_exchange_names)},
+   offsetof(AlquimiaProblemMetaData, ion_exchange_names), kBasisPerBulk},
   {"gas_concentration", false, offsetof(AlquimiaState, gas_concentration),
    offsetof(AlquimiaSizes, num_gases),
-   offsetof(AlquimiaProblemMetaData, gas_names)},
+   offsetof(AlquimiaProblemMetaData, gas_names), kBasisNone},
+  /* Derived; a model feature, not a species name, so it sets no metadata
+  ** names. Also needs num_sorbed; see UpdateSizesForMapping. */
+  {"total_inventory", false, kNoOffset,
+   offsetof(AlquimiaSizes, num_primary), kNoOffset, kBasisPerBulk},
+  {"constant", true, kNoOffset, kNoOffset, kNoOffset, kBasisNone},
 };
 
 /* Compile-time check that kFieldTable has one entry per StateField. */
@@ -161,6 +177,14 @@ typedef struct {
   /* Points into OnnxEngineState.onnx_config, which lives as long as the
   ** engine. Not owned. */
   const char *feature;
+  /* Schema version 2 conversion: model = transform(scale*basis(x)+offset);
+  ** version 1 mappings keep the defaults (native, 1, 0, none). */
+  OnnxAlquimiaBasis basis;
+  double scale;
+  double offset;
+  OnnxAlquimiaTransform transform;
+  double value;   /* kFieldConstant */
+  bool conserve;  /* outputs: conserve the total inventory */
 } FeatureMapping;
 
 /* The model's input or output tensors, in session order. */
@@ -263,6 +287,7 @@ static bool FindField(const char *name, StateField *field)
 static bool SharesMetadataNames(StateField a, StateField b)
 {
   return !FieldInfoFor(a)->is_scalar && !FieldInfoFor(b)->is_scalar &&
+         FieldInfoFor(a)->names_offset != kNoOffset &&
          FieldInfoFor(a)->names_offset == FieldInfoFor(b)->names_offset;
 }
 
@@ -313,7 +338,11 @@ static bool ParseConfigMapping(
 {
   bool is_scalar;
 
-  if (!FindField(alquimia_state, &mapping->alquimia_state))
+  memset(mapping, 0, sizeof(*mapping));
+  mapping->scale = 1.0;
+  if (!FindField(alquimia_state, &mapping->alquimia_state) ||
+      mapping->alquimia_state == kFieldTotalInventory ||
+      mapping->alquimia_state == kFieldConstant)
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
@@ -332,6 +361,87 @@ static bool ParseConfigMapping(
     return false;
   }
   mapping->alquimia_state_index = alquimia_state_index;
+  return true;
+}
+
+/**
+ * @brief Converts one config input/output entry into a runtime mapping.
+ * @param[in] entry Parsed config entry (version 1 entries carry the defaults).
+ * @param[in] is_output Outputs must name a field with state storage.
+ * @param[out] mapping Returns the runtime mapping on success.
+ * @param[out] status Returns an engine-integrity error.
+ *
+ * Source derived maps to kFieldTotalInventory and source constant to
+ * kFieldConstant. A basis must convert from the field's own basis: water
+ * needs a per-bulk field, bulk a per-water field.
+ */
+static bool MappingFromEntry(
+    const OnnxAlquimiaMapping *entry,
+    bool is_output,
+    FeatureMapping *mapping,
+    AlquimiaEngineStatus *status)
+{
+  FieldBasis field_basis;
+
+  if (entry->source == kOnnxSourceDerived ||
+      entry->source == kOnnxSourceConstant)
+  {
+    memset(mapping, 0, sizeof(*mapping));
+    mapping->alquimia_state = entry->source == kOnnxSourceDerived
+        ? kFieldTotalInventory : kFieldConstant;
+    mapping->alquimia_state_index =
+        entry->source == kOnnxSourceDerived ? entry->alquimia_state_index : 0;
+    if (mapping->alquimia_state_index == INT_MAX)
+    {
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "ONNX config index too large for feature '%s'.", entry->feature);
+      return false;
+    }
+  }
+  else if (entry->source != kOnnxSourceState)
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX feature '%s': source not supported here.", entry->feature);
+    return false;
+  }
+  else if (!ParseConfigMapping(entry->alquimia_state,
+                               entry->alquimia_state_index, mapping, status))
+  {
+    return false;
+  }
+  mapping->feature = entry->feature;
+  mapping->basis = entry->basis;
+  mapping->scale = entry->scale;
+  mapping->offset = entry->offset;
+  mapping->transform = entry->transform;
+  mapping->value = entry->value;
+  mapping->conserve = entry->conserve_total_inventory;
+
+  if (is_output && FieldInfoFor(mapping->alquimia_state)->state_offset == kNoOffset)
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX %s is an input-only mapping.",
+             FieldInfoFor(mapping->alquimia_state)->name);
+    return false;
+  }
+  field_basis = FieldInfoFor(mapping->alquimia_state)->basis;
+  if ((mapping->basis == kOnnxBasisWater && field_basis != kBasisPerBulk) ||
+      (mapping->basis == kOnnxBasisBulk && field_basis != kBasisPerWater))
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "ONNX feature '%s': basis '%s' needs a %s field; '%s' is %s.",
+             entry->feature,
+             mapping->basis == kOnnxBasisWater ? "water" : "bulk",
+             mapping->basis == kOnnxBasisWater ? "per-bulk" : "per-water",
+             FieldInfoFor(mapping->alquimia_state)->name,
+             field_basis == kBasisPerWater ? "per water"
+             : field_basis == kBasisPerBulk ? "per bulk" : "not volume-based");
+    return false;
+  }
   return true;
 }
 
@@ -364,9 +474,11 @@ static void UpdateSizesForMapping(
     return;
   }
   GrowSize((int *)((char *)sizes + offset), required_size);
-  /* The derived total reads both total_mobile and total_immobile. */
-  if (mapping->alquimia_state == kFieldTotalMobileImmobile)
+  /* Derived totals read, and conserved outputs write, both phases. */
+  if (mapping->alquimia_state == kFieldTotalMobileImmobile ||
+      mapping->alquimia_state == kFieldTotalInventory || mapping->conserve)
   {
+    GrowSize(&sizes->num_primary, required_size);
     GrowSize(&sizes->num_sorbed, required_size);
   }
 }
@@ -501,14 +613,15 @@ static bool ValidateFeatureNames(
  * @return True when resolved or ignored.
  *
  * Rules:
- * - total_mobile_immobile is derived, so it can't be set directly; set
- *   total_mobile and/or total_immobile instead.
+ * - total_mobile_immobile and total_inventory are derived, so they can't be
+ *   set directly; set total_mobile and/or total_immobile instead.
  * - A bare number (no state field) is only accepted when the name matches
- *   exactly one input and that input is not total_mobile_immobile; otherwise
- *   the split between fields would be a guess.
+ *   exactly one input and that input is not derived; otherwise the split
+ *   between fields would be a guess.
  * - An explicit field must be the input's field or share its metadata
- *   vector (e.g. total_immobile for a total_mobile input); the index is
- *   taken from the input.
+ *   vector (e.g. total_immobile for a total_mobile input), or be a phase of
+ *   a derived total; the index is taken from the input.
+ * - Constant inputs cannot be set by conditions.
  */
 static bool ResolveConditionMapping(
     const OnnxEngineState *onnx_state,
@@ -533,6 +646,7 @@ static bool ResolveConditionMapping(
              "specify total_mobile and/or total_immobile.", item->feature);
     return false;
   }
+  mapping->feature = NULL;  /* ParseConfigMapping clears the mapping */
   for (i = 0; i < onnx_state->total_flat_inputs; ++i)
   {
     const FeatureMapping *input = &onnx_state->input_mappings[i];
@@ -540,9 +654,19 @@ static bool ResolveConditionMapping(
     {
       continue;
     }
+    if (input->alquimia_state == kFieldConstant)
+    {
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "Condition feature '%s' is a constant input and cannot be "
+               "set by a condition.", item->feature);
+      return false;
+    }
     /* Bare number for a repeated name or a derived total: ambiguous. */
     if (item->alquimia_state == NULL &&
-        (matched_input != NULL || input->alquimia_state == kFieldTotalMobileImmobile))
+        (matched_input != NULL ||
+         input->alquimia_state == kFieldTotalMobileImmobile ||
+         input->alquimia_state == kFieldTotalInventory))
     {
       status->error = kAlquimiaErrorEngineIntegrity;
       snprintf(status->message, kAlquimiaMaxStringLength,
@@ -562,7 +686,10 @@ static bool ResolveConditionMapping(
   }
   if (mapping->alquimia_state != matched_input->alquimia_state &&
       !SharesMetadataNames(mapping->alquimia_state,
-                           matched_input->alquimia_state))
+                           matched_input->alquimia_state) &&
+      !(matched_input->alquimia_state == kFieldTotalInventory &&
+        (mapping->alquimia_state == kFieldTotalMobile ||
+         mapping->alquimia_state == kFieldTotalImmobile)))
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
@@ -630,21 +757,12 @@ static bool BuildRoleMappings(
                kind, entry->tensor, entry->tensor_element_index);
       goto done;
     }
-    if (!ParseConfigMapping(entry->alquimia_state, entry->alquimia_state_index,
-                            &mappings[flat_index], status))
+    /* The feature name is not copied: onnx_config lives as long as the
+    ** engine. */
+    if (!MappingFromEntry(entry, is_output, &mappings[flat_index], status))
     {
       goto done;
     }
-    if (is_output &&
-        mappings[flat_index].alquimia_state == kFieldTotalMobileImmobile)
-    {
-      status->error = kAlquimiaErrorEngineIntegrity;
-      snprintf(status->message, kAlquimiaMaxStringLength,
-               "ONNX total_mobile_immobile is an input-only mapping.");
-      goto done;
-    }
-    /* Not copied: onnx_config lives as long as the engine. */
-    mappings[flat_index].feature = entry->feature;
     seen[flat_index] = true;
     UpdateSizesForMapping(&mappings[flat_index], sizes);
   }
@@ -732,6 +850,13 @@ static bool BuildConfigMappings(
         UpdateSizesForMapping(&mapping, sizes);
       }
     }
+  }
+  /* Version 2: sorbed totals are indexed like the primary species, so a
+  ** model that maps only total_immobile still gets matching primaries
+  ** (AllocateAlquimiaState requires num_primary > 0). */
+  if (config->schema_version >= 2)
+  {
+    GrowSize(&sizes->num_primary, sizes->num_sorbed);
   }
   return true;
 }
@@ -827,6 +952,45 @@ static double GetAlquimiaValue(
 {
   const double *slot;
 
+  if (mapping.alquimia_state == kFieldConstant)
+  {
+    return mapping.value;
+  }
+  /* Derived inventory = 1000*phi*Sw*mobile + immobile, in mol/m^3 bulk. */
+  if (mapping.alquimia_state == kFieldTotalInventory)
+  {
+    double mobile;
+    double immobile;
+    double inventory;
+    double water_volume = WaterVolumePerBulk(state->porosity, properties, status);
+    if (status->error != kAlquimiaNoError)
+    {
+      return 0.0;
+    }
+    mapping.alquimia_state = kFieldTotalMobile;
+    mobile = GetAlquimiaValue(state, properties, mapping, status);
+    if (status->error != kAlquimiaNoError)
+    {
+      return 0.0;
+    }
+    mapping.alquimia_state = kFieldTotalImmobile;
+    immobile = GetAlquimiaValue(state, properties, mapping, status);
+    if (status->error != kAlquimiaNoError)
+    {
+      return 0.0;
+    }
+    inventory = water_volume * mobile + immobile;
+    if (!isfinite(inventory))
+    {
+      status->error = kAlquimiaErrorEngineIntegrity;
+      snprintf(status->message, kAlquimiaMaxStringLength,
+               "Non-finite ONNX total_inventory at index %d.",
+               mapping.alquimia_state_index);
+      return 0.0;
+    }
+    return inventory;
+  }
+
   /* Derived total = mobile + immobile, in mol/L water. */
   if (mapping.alquimia_state == kFieldTotalMobileImmobile)
   {
@@ -866,13 +1030,20 @@ static double GetAlquimiaValue(
   return slot != NULL ? *slot : 0.0;
 }
 
-/* Reads one model input. total_immobile is converted from mol/m^3 bulk to
-** mol/L water, since tensors use mol/L for both phases. Non-finite inputs
-** are an error. */
+/**
+ * @brief Reads one model input in the model's units.
+ * @param[in] implicit_units Version 1: total_immobile is converted from
+ *        mol/m^3 bulk to mol/L water, and nothing else is converted.
+ *        Version 2: the mapping's basis, scale, offset and transform apply,
+ *        model = transform(scale * basis(x) + offset), and nothing else.
+ *
+ * Non-finite inputs, and non-positive arguments of a logarithm, are errors.
+ */
 static double GetAlquimiaModelInput(
     const AlquimiaState *state,
     const AlquimiaProperties *properties,
     FeatureMapping mapping,
+    bool implicit_units,
     AlquimiaEngineStatus *status)
 {
   double value = GetAlquimiaValue(state, properties, mapping, status);
@@ -880,7 +1051,7 @@ static double GetAlquimiaModelInput(
   {
     return 0.0;
   }
-  if (mapping.alquimia_state == kFieldTotalImmobile)
+  if (implicit_units && mapping.alquimia_state == kFieldTotalImmobile)
   {
     double water_volume = WaterVolumePerBulk(state->porosity, properties, status);
     if (status->error != kAlquimiaNoError)
@@ -889,11 +1060,82 @@ static double GetAlquimiaModelInput(
     }
     value /= water_volume;  /* [moles/m^3 bulk] -> [molarity] */
   }
+  if (!implicit_units)
+  {
+    if (mapping.basis != kOnnxBasisNative)
+    {
+      double water_volume = WaterVolumePerBulk(state->porosity, properties, status);
+      if (status->error != kAlquimiaNoError)
+      {
+        return 0.0;
+      }
+      value = mapping.basis == kOnnxBasisWater ? value / water_volume
+                                               : value * water_volume;
+    }
+    value = mapping.scale * value + mapping.offset;
+    if (mapping.transform != kOnnxTransformNone)
+    {
+      if (!(value > 0.0))
+      {
+        status->error = kAlquimiaErrorEngineIntegrity;
+        snprintf(status->message, kAlquimiaMaxStringLength,
+                 "ONNX input for feature '%s' is %g; its %s transform needs a "
+                 "positive value.", mapping.feature, value,
+                 mapping.transform == kOnnxTransformLog10 ? "log10" : "ln");
+        return 0.0;
+      }
+      value = mapping.transform == kOnnxTransformLog10 ? log10(value) : log(value);
+    }
+  }
   if (!isfinite(value))
   {
     status->error = kAlquimiaErrorEngineIntegrity;
     snprintf(status->message, kAlquimiaMaxStringLength,
              "Non-finite ONNX input for feature '%s'.", mapping.feature);
+    return 0.0;
+  }
+  return value;
+}
+
+/**
+ * @brief Converts a version 2 model output to the field's Alquimia units.
+ * @param[in] new_porosity Porosity after the step, for the basis conversion.
+ * @return x = basis_inverse((inverse_transform(y) - offset) / scale), or 0.0
+ *         after recording an error.
+ */
+static double ModelOutputToNative(
+    double y,
+    FeatureMapping mapping,
+    double new_porosity,
+    const AlquimiaProperties *properties,
+    AlquimiaEngineStatus *status)
+{
+  double value = y;
+  if (mapping.transform == kOnnxTransformLog10)
+  {
+    value = pow(10.0, value);
+  }
+  else if (mapping.transform == kOnnxTransformLn)
+  {
+    value = exp(value);
+  }
+  value = (value - mapping.offset) / mapping.scale;
+  if (mapping.basis != kOnnxBasisNative)
+  {
+    double water_volume = WaterVolumePerBulk(new_porosity, properties, status);
+    if (status->error != kAlquimiaNoError)
+    {
+      return 0.0;
+    }
+    value = mapping.basis == kOnnxBasisWater ? value * water_volume
+                                             : value / water_volume;
+  }
+  if (!isfinite(value))
+  {
+    status->error = kAlquimiaErrorEngineIntegrity;
+    snprintf(status->message, kAlquimiaMaxStringLength,
+             "Non-finite ONNX output for feature '%s' after unit conversion.",
+             mapping.feature);
     return 0.0;
   }
   return value;
@@ -940,8 +1182,10 @@ static bool HasMapping(
 }
 
 /* For each mobile/immobile output, records at setup whether the
-** conservation step should be skipped: true when the model also outputs the
-** other phase, or does not read total_mobile_immobile for that component. */
+** conservation step should be skipped. Version 1: true when the model also
+** outputs the other phase, or does not read total_mobile_immobile for that
+** component. Version 2: true unless the output sets conserve; conserve with
+** the other phase also an output is an error. */
 static bool BuildPairedOutputLookup(
     OnnxEngineState *onnx_state,
     AlquimiaEngineStatus *status)
@@ -976,6 +1220,22 @@ static bool BuildPairedOutputLookup(
     {
       continue;
     }
+    if (onnx_state->onnx_config.schema_version >= 2)
+    {
+      if (mapping->conserve &&
+          HasMapping(onnx_state->output_mappings,
+                     onnx_state->total_flat_outputs, paired_state,
+                     mapping->alquimia_state_index))
+      {
+        status->error = kAlquimiaErrorEngineIntegrity;
+        snprintf(status->message, kAlquimiaMaxStringLength,
+                 "ONNX output '%s' sets conserve, but the model also outputs "
+                 "the other phase of that component.", mapping->feature);
+        return false;
+      }
+      onnx_state->output_has_paired_mapping[i] = !mapping->conserve;
+      continue;
+    }
     onnx_state->output_has_paired_mapping[i] =
         !HasMapping(onnx_state->input_mappings, onnx_state->total_flat_inputs,
                     kFieldTotalMobileImmobile, mapping->alquimia_state_index) ||
@@ -993,7 +1253,10 @@ static bool BuildPairedOutputLookup(
  * @param[in] new_porosity Final porosity after all mapped outputs.
  * @param[in] mapping Validated model-output destination.
  * @param[in] has_paired_mapping Whether conservation of the paired phase is skipped.
- * @param[in] value Model output; mobile and immobile values are mol/L water.
+ * @param[in] implicit_units Version 1: an immobile value is mol/L water and
+ *        is converted here. Version 2: the value is already in the field's
+ *        Alquimia units (see ModelOutputToNative).
+ * @param[in] value Model output.
  * @param[out] status Returns mapped-state access errors.
  *
  * When a model maps total_mobile_immobile[i] as an input and outputs only one
@@ -1009,6 +1272,7 @@ static void SetAlquimiaModelOutput(
     double new_porosity,
     FeatureMapping mapping,
     bool has_paired_mapping,
+    bool implicit_units,
     double value,
     AlquimiaEngineStatus *status)
 {
@@ -1020,8 +1284,8 @@ static void SetAlquimiaModelOutput(
   double old_water_volume;
   double new_water_volume;
 
-  /* Immobile outputs are mol/L water; convert to mol/m^3 bulk. */
-  if (mapping.alquimia_state == kFieldTotalImmobile)
+  /* Version 1 immobile outputs are mol/L water; convert to mol/m^3 bulk. */
+  if (implicit_units && mapping.alquimia_state == kFieldTotalImmobile)
   {
     new_water_volume = WaterVolumePerBulk(new_porosity, properties, status);
     if (status->error != kAlquimiaNoError)
@@ -1392,11 +1656,9 @@ static bool InspectTensors(
  * @brief Rejects schema version 2 features this engine does not run yet.
  * @return True when the config only uses what version 1 already runs.
  *
- * Version 2 parses fully, but speciation, derived and constant sources,
- * component names and unit conversion are implemented in later stages.
- * total_immobile is also rejected: version 1 converts it implicitly to
- * mol/L water, version 2 only through basis. Remove each check together with
- * its implementation.
+ * Version 2 parses fully, but the speciation engine (the speciation block,
+ * source speciation, and component names) comes in later stages. Remove
+ * each check together with its implementation.
  */
 static bool CheckImplementedV2(
     const OnnxAlquimiaConfig *config,
@@ -1418,26 +1680,13 @@ static bool CheckImplementedV2(
     const OnnxAlquimiaMapping *m = i < config->num_inputs
         ? &config->inputs[i] : &config->outputs[i - config->num_inputs];
     const char *what = NULL;
-    if (m->source != kOnnxSourceState)
+    if (m->source == kOnnxSourceSpeciation)
     {
-      what = "a source other than 'state'";
+      what = "source 'speciation'";
     }
     else if (m->component != NULL)
     {
       what = "'component'";
-    }
-    else if (m->basis != kOnnxBasisNative || m->scale != 1.0 ||
-             m->offset != 0.0 || m->transform != kOnnxTransformNone)
-    {
-      what = "unit conversion (basis, scale, offset, transform)";
-    }
-    else if (m->conserve_total_inventory)
-    {
-      what = "'conserve'";
-    }
-    else if (strcmp(m->alquimia_state, "total_immobile") == 0)
-    {
-      what = "total_immobile (its version 2 units are not implemented)";
     }
     if (what != NULL)
     {
@@ -1816,6 +2065,7 @@ void onnx_alquimia_reactionstepoperatorsplit(
   size_t flat_index;
   double old_porosity;
   double new_porosity;
+  bool implicit_units;
 
   status->error = kAlquimiaNoError;
   status->message[0] = '\0';
@@ -1832,6 +2082,7 @@ void onnx_alquimia_reactionstepoperatorsplit(
 
 
 
+  implicit_units = onnx_state->onnx_config.schema_version < 2;
   old_porosity = state->porosity;
   new_porosity = old_porosity;
 
@@ -1842,7 +2093,8 @@ void onnx_alquimia_reactionstepoperatorsplit(
     for (k = 0; k < onnx_state->input_tensors.total_size[i]; ++k, ++flat_index)
     {
       onnx_state->input_tensors.data[i][k] = GetAlquimiaModelInput(
-          state, properties, onnx_state->input_mappings[flat_index], status);
+          state, properties, onnx_state->input_mappings[flat_index],
+          implicit_units, status);
       if (status->error != kAlquimiaNoError)
       {
         return;
@@ -1884,7 +2136,15 @@ void onnx_alquimia_reactionstepoperatorsplit(
       if (onnx_state->output_mappings[flat_index].alquimia_state ==
           kFieldPorosity)
       {
-        new_porosity = value;
+        /* Porosity has no basis, so it converts without the new porosity. */
+        new_porosity = implicit_units
+            ? value
+            : ModelOutputToNative(value, onnx_state->output_mappings[flat_index],
+                                  old_porosity, properties, status);
+        if (status->error != kAlquimiaNoError)
+        {
+          return;
+        }
       }
     }
   }
@@ -1895,11 +2155,21 @@ void onnx_alquimia_reactionstepoperatorsplit(
   {
     for (k = 0; k < onnx_state->output_tensors.total_size[i]; ++k, ++flat_index)
     {
+      double value = onnx_state->output_tensors.data[i][k];
+      if (!implicit_units)
+      {
+        value = ModelOutputToNative(value, onnx_state->output_mappings[flat_index],
+                                    new_porosity, properties, status);
+        if (status->error != kAlquimiaNoError)
+        {
+          return;
+        }
+      }
       SetAlquimiaModelOutput(
           state, properties, old_porosity, new_porosity,
           onnx_state->output_mappings[flat_index],
           onnx_state->output_has_paired_mapping[flat_index],
-          onnx_state->output_tensors.data[i][k], status);
+          implicit_units, value, status);
       if (status->error != kAlquimiaNoError)
       {
         return;

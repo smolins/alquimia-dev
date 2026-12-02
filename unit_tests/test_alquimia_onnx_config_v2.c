@@ -9,11 +9,13 @@
 */
 /* ****************************************************************************
 **
-** ONNX JSON schema version 2: parser tests.
+** ONNX JSON schema version 2: parser and runtime tests.
 **
 ** Notes:
 **
-**  * Calls OnnxAlquimiaLoadConfig directly; no ONNX model is loaded.
+**  * V01-V05 call OnnxAlquimiaLoadConfig directly; no ONNX model is loaded.
+**  * V06-V11 run the deterministic test models through the engine to check
+**    unit conversion, constants, the derived total inventory and conserve.
 **  * JSON is written with single quotes for readability and converted to
 **    double quotes before parsing, so test strings must not contain '.
 **  * Uses its own temporary file so it can run in parallel with the other
@@ -418,14 +420,6 @@ static void TestV05NotImplementedAtSetup(void)
        V2_HEAD SPECIATION "'conditions':{'c1':{'f':1}},"
        ONE_INPUT("'alquimia_state':'porosity'"),
        "speciation block is not implemented yet"},
-      {"constant source",
-       V2_HEAD "'conditions':{'c1':{'f':1}},"
-       ONE_INPUT("'source':'constant','value':1"),
-       "not implemented yet"},
-      {"unit conversion",
-       V2_HEAD "'conditions':{'c1':{'f':1}},"
-       ONE_INPUT("'alquimia_state':'porosity','scale':2"),
-       "unit conversion"},
   };
   size_t i;
   printf("V05 version 2 features not implemented yet\n");
@@ -463,6 +457,300 @@ static void TestV05NotImplementedAtSetup(void)
     FreeAlquimiaEngineStatus(&status);
   }
 }
+
+/* ---------- runtime: run small deterministic models ---------- */
+
+#define MODEL_DIR CMAKE_CURRENT_SOURCE_DIR "/onnx_test_cases/deterministic/"
+#define POROSITY 0.25
+#define WATER_VOLUME (1000.0 * POROSITY)  /* saturation 1 */
+
+typedef struct
+{
+  AlquimiaInterface interface;
+  void *engine;
+  AlquimiaSizes sizes;
+  AlquimiaEngineFunctionality functionality;
+  AlquimiaEngineStatus status;
+  AlquimiaState state;
+  AlquimiaProperties properties;
+  AlquimiaAuxiliaryData aux_data;
+  bool allocated;
+} ModelRun;
+
+/* Writes the config (single-quoted JSON; %s is replaced by MODEL_DIR + model),
+** sets up the engine and processes condition c1. */
+static bool StartRun(ModelRun *run, const char *json_format, const char *model)
+{
+  char json[4096];
+  char path[2048];
+  AlquimiaGeochemicalCondition condition;
+
+  memset(run, 0, sizeof(*run));
+  AllocateAlquimiaEngineStatus(&run->status);
+  CreateAlquimiaInterface("ONNX", &run->interface, &run->status);
+  snprintf(path, sizeof(path), "%s%s", MODEL_DIR, model);
+  snprintf(json, sizeof(json), json_format, path);
+  if (run->status.error != kAlquimiaNoError || !WriteConfig(json))
+  {
+    return false;
+  }
+  run->interface.Setup(TEMP_CONFIG, true, &run->engine, &run->sizes,
+                       &run->functionality, &run->status);
+  remove(TEMP_CONFIG);
+  if (run->status.error != kAlquimiaNoError)
+  {
+    return false;
+  }
+  AllocateAlquimiaState(&run->sizes, &run->state);
+  AllocateAlquimiaProperties(&run->sizes, &run->properties);
+  AllocateAlquimiaAuxiliaryData(&run->sizes, &run->aux_data);
+  run->allocated = true;
+  run->state.porosity = POROSITY;
+  run->properties.saturation = 1.0;
+  memset(&condition, 0, sizeof(condition));
+  condition.name = (char *)"c1";
+  run->interface.ProcessCondition(&run->engine, &condition, &run->properties,
+                                  &run->state, &run->aux_data, &run->status);
+  return run->status.error == kAlquimiaNoError;
+}
+
+static bool Step(ModelRun *run)
+{
+  run->interface.ReactionStepOperatorSplit(&run->engine, 1.0, &run->properties,
+                                           &run->state, &run->aux_data, 0,
+                                           &run->status);
+  return run->status.error == kAlquimiaNoError;
+}
+
+static void EndRun(ModelRun *run)
+{
+  if (run->engine != NULL)
+  {
+    AlquimiaEngineStatus status;
+    AllocateAlquimiaEngineStatus(&status);
+    run->interface.Shutdown(&run->engine, &status);
+    FreeAlquimiaEngineStatus(&status);
+  }
+  if (run->allocated)
+  {
+    FreeAlquimiaState(&run->state);
+    FreeAlquimiaProperties(&run->properties);
+    FreeAlquimiaAuxiliaryData(&run->aux_data);
+  }
+  FreeAlquimiaEngineStatus(&run->status);
+}
+
+static bool Near(double a, double b)
+{
+  return fabs(a - b) <= 1e-12 * fmax(1.0, fmax(fabs(a), fabs(b)));
+}
+
+#define CHECK_RUN(call)                                                   \
+  do                                                                      \
+  {                                                                       \
+    if (!(call))                                                          \
+    {                                                                     \
+      fprintf(stderr, "  FAILED %s:%d: %s: %s\n", __FILE__, __LINE__,     \
+              #call, run.status.message);                                 \
+      ++num_failures;                                                     \
+      EndRun(&run);                                                       \
+      return;                                                             \
+    }                                                                     \
+  } while (0)
+
+/* Identity model: one input element, one output element. */
+#define IDENTITY_JSON(conditions, input_keys, output_keys)                \
+  "{'schema_version':2,'model':'%s','conditions':{'c1':{" conditions      \
+  "}},'inputs':[{'tensor':'input','tensor_element_index':0,"              \
+  "'feature':'x'," input_keys "}],'outputs':[{'tensor':'output',"         \
+  "'tensor_element_index':0,'feature':'y'," output_keys "}]}"
+
+/* Input conversion: log10(scale * site density / water volume), the LSURF
+** Site_Density feature, plus a constant, through add_two_inputs. */
+static void TestV06InputConversion(void)
+{
+  ModelRun run;
+  const char *json =
+      "{'schema_version':2,'model':'%s',"
+      "'conditions':{'c1':{'Site_Density':1.974e-4}},"
+      "'inputs':[{'tensor':'left','tensor_element_index':0,"
+      "'feature':'Site_Density','alquimia_state':'surface_site_density',"
+      "'basis':'water','scale':36.25328738,'transform':'log10'},"
+      "{'tensor':'right','tensor_element_index':0,'feature':'zero',"
+      "'source':'constant','value':0}],"
+      "'outputs':[{'tensor':'sum','tensor_element_index':0,'feature':'out',"
+      "'alquimia_state':'total_mobile'}]}";
+  printf("V06 input conversion (basis, scale, log10) and constant\n");
+  CHECK_RUN(StartRun(&run, json, "add_two_inputs.onnx"));
+  CHECK(run.sizes.num_surface_sites == 1);
+  CHECK(run.state.surface_site_density.data[0] == 1.974e-4);
+  CHECK_RUN(Step(&run));
+  CHECK(Near(run.state.total_mobile.data[0],
+             log10(36.25328738 * 1.974e-4 / WATER_VOLUME)));
+  CHECK(fabs(run.state.total_mobile.data[0] - (-4.5432786)) < 1e-4);
+  EndRun(&run);
+}
+
+/* Output inverse, and no implicit total_immobile conversion in version 2:
+** y = 2 -> 10^2 / scale 2 = 50 mol/L water -> 50 * water volume. */
+static void TestV07OutputInverse(void)
+{
+  ModelRun run;
+  printf("V07 output inverse conversion into total_immobile\n");
+  CHECK_RUN(StartRun(&run,
+      IDENTITY_JSON("", "'source':'constant','value':2",
+                    "'alquimia_state':'total_immobile','basis':'water',"
+                    "'scale':2,'transform':'log10'"),
+      "identity_double.onnx"));
+  CHECK_RUN(Step(&run));
+  CHECK(Near(run.state.total_immobile.data[0], 50.0 * WATER_VOLUME));
+  EndRun(&run);
+}
+
+/* Offset: a constant 25 (deg C) read as 298.15 (K). */
+static void TestV08Offset(void)
+{
+  ModelRun run;
+  printf("V08 offset\n");
+  CHECK_RUN(StartRun(&run,
+      IDENTITY_JSON("", "'source':'constant','value':25,'offset':273.15",
+                    "'alquimia_state':'total_mobile'"),
+      "identity_double.onnx"));
+  CHECK_RUN(Step(&run));
+  CHECK(Near(run.state.total_mobile.data[0], 298.15));
+  EndRun(&run);
+}
+
+/* Derived total inventory and conserve: the model returns half of T/Vw as
+** the aqueous concentration, so half of the inventory sorbs. Repeated steps
+** give the same split (the inventory does not change). */
+static void TestV09DerivedInventoryAndConserve(void)
+{
+  ModelRun run;
+  const double mobile = 1.0e-3;  /* mol/L water */
+  const double immobile = 0.5;   /* mol/m^3 bulk */
+  const double inventory = WATER_VOLUME * mobile + immobile;
+  int step;
+  printf("V09 derived total_inventory and conserve\n");
+  CHECK_RUN(StartRun(&run,
+      IDENTITY_JSON("'x':{'total_mobile':1e-3,'total_immobile':0.5}",
+                    "'source':'derived','quantity':'total_inventory',"
+                    "'basis':'water','scale':0.5",
+                    "'alquimia_state':'total_mobile',"
+                    "'conserve':'total_inventory'"),
+      "identity_double.onnx"));
+  CHECK(run.sizes.num_primary == 1 && run.sizes.num_sorbed == 1);
+  CHECK(run.state.total_mobile.data[0] == mobile);
+  CHECK(run.state.total_immobile.data[0] == immobile);
+  for (step = 0; step < 3; ++step)
+  {
+    CHECK_RUN(Step(&run));
+    CHECK(Near(run.state.total_mobile.data[0], 0.5 * inventory / WATER_VOLUME));
+    CHECK(Near(run.state.total_immobile.data[0], 0.5 * inventory));
+    CHECK(Near(WATER_VOLUME * run.state.total_mobile.data[0] +
+               run.state.total_immobile.data[0], inventory));
+  }
+  EndRun(&run);
+}
+
+/* Without conserve, a version 2 output writes only its own field. */
+static void TestV10NoConserve(void)
+{
+  ModelRun run;
+  printf("V10 output without conserve\n");
+  CHECK_RUN(StartRun(&run,
+      IDENTITY_JSON("'x':{'total_mobile':1e-3,'total_immobile':0.5}",
+                    "'source':'derived','quantity':'total_inventory',"
+                    "'basis':'water'",
+                    "'alquimia_state':'total_mobile'"),
+      "identity_double.onnx"));
+  CHECK_RUN(Step(&run));
+  CHECK(Near(run.state.total_mobile.data[0], 1e-3 + 0.5 / WATER_VOLUME));
+  CHECK(run.state.total_immobile.data[0] == 0.5);
+  EndRun(&run);
+}
+
+/* Setup and step errors. */
+static void TestV11RuntimeFailures(void)
+{
+  static const struct
+  {
+    const char *name;
+    const char *json;
+    const char *model;
+    const char *expected;
+  } setup_cases[] = {
+      {"basis water on a per-water field",
+       IDENTITY_JSON("'x':1", "'alquimia_state':'total_mobile','basis':'water'",
+                     "'alquimia_state':'total_mobile','alquimia_state_index':1"),
+       "identity_double.onnx", "needs a per-bulk field"},
+      {"basis bulk on a per-bulk field",
+       IDENTITY_JSON("'x':1",
+                     "'alquimia_state':'surface_site_density','basis':'bulk'",
+                     "'alquimia_state':'total_mobile'"),
+       "identity_double.onnx", "needs a per-water field"},
+      {"basis on a scalar",
+       IDENTITY_JSON("'x':1", "'alquimia_state':'porosity','basis':'water'",
+                     "'alquimia_state':'total_mobile'"),
+       "identity_double.onnx", "not volume-based"},
+      {"total_inventory named as a state field",
+       IDENTITY_JSON("'x':1", "'alquimia_state':'total_inventory'",
+                     "'alquimia_state':'total_mobile'"),
+       "identity_double.onnx", "Unsupported AlquimiaState variable"},
+      {"condition sets a constant",
+       IDENTITY_JSON("'x':1", "'source':'constant','value':1",
+                     "'alquimia_state':'total_mobile'"),
+       "identity_double.onnx", "constant input"},
+      {"condition bare number for a derived total",
+       IDENTITY_JSON("'x':1", "'source':'derived','quantity':'total_inventory'",
+                     "'alquimia_state':'total_mobile'"),
+       "identity_double.onnx", "requires explicit state fields"},
+      {"conserve with the other phase also an output",
+       "{'schema_version':2,'model':'%s','conditions':{'c1':{'c':1,'d':1}},"
+       "'inputs':[{'tensor':'input','tensor_element_index':0,'feature':'c',"
+       "'alquimia_state':'total_mobile','alquimia_state_index':2},"
+       "{'tensor':'input','tensor_element_index':1,'feature':'d',"
+       "'alquimia_state':'total_mobile','alquimia_state_index':3}],"
+       "'outputs':[{'tensor':'copy','tensor_element_index':0,'feature':'a',"
+       "'alquimia_state':'total_mobile','conserve':'total_inventory'},"
+       "{'tensor':'copy','tensor_element_index':1,'feature':'b',"
+       "'alquimia_state':'total_mobile','alquimia_state_index':1},"
+       "{'tensor':'shifted','tensor_element_index':0,'feature':'a',"
+       "'alquimia_state':'total_immobile'},"
+       "{'tensor':'shifted','tensor_element_index':1,'feature':'b',"
+       "'alquimia_state':'total_immobile','alquimia_state_index':1}]}",
+       "single_input_multiple_outputs.onnx", "also outputs the other phase"},
+  };
+  size_t i;
+  ModelRun run;
+
+  printf("V11 runtime failures\n");
+  for (i = 0; i < sizeof(setup_cases) / sizeof(setup_cases[0]); ++i)
+  {
+    if (StartRun(&run, setup_cases[i].json, setup_cases[i].model) ||
+        strstr(run.status.message, setup_cases[i].expected) == NULL)
+    {
+      fprintf(stderr, "  FAILED %s: error %d '%s', expected '%s'.\n",
+              setup_cases[i].name, run.status.error, run.status.message,
+              setup_cases[i].expected);
+      ++num_failures;
+    }
+    EndRun(&run);
+  }
+
+  /* log10 of a zero input fails at the step, not at setup. */
+  CHECK_RUN(StartRun(&run,
+      IDENTITY_JSON("'x':0", "'alquimia_state':'total_mobile',"
+                    "'transform':'log10'",
+                    "'alquimia_state':'total_mobile','alquimia_state_index':1"),
+      "identity_double.onnx"));
+  if (Step(&run) || strstr(run.status.message, "needs a positive value") == NULL)
+  {
+    fprintf(stderr, "  FAILED log10 of zero: '%s'.\n", run.status.message);
+    ++num_failures;
+  }
+  EndRun(&run);
+}
 #endif
 
 int main(void)
@@ -474,6 +762,12 @@ int main(void)
   TestV03Version1Unchanged();
   TestV04Failures();
   TestV05NotImplementedAtSetup();
+  TestV06InputConversion();
+  TestV07OutputInverse();
+  TestV08Offset();
+  TestV09DerivedInventoryAndConserve();
+  TestV10NoConserve();
+  TestV11RuntimeFailures();
   if (num_failures != 0)
   {
     fprintf(stderr, "%d failure(s).\n", num_failures);
